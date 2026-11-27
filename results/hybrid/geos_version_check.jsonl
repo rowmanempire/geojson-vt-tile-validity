@@ -1,0 +1,4 @@
+{"geos":"3.13.0-CAPI-1.19.0","tile":"9/295/144","rings":738,"flagged":1,"isValid":0,"area":7073507.5,"buffer0":9449016.47690244,"makeValid":7711035.582837136}
+{"geos": "3.14.1", "tile": "9/295/144", "isValid": false, "area": 7073507.5, "buffer0": 7073517.47690244, "makeValid": 7711035.582837136}
+{"geos":"3.13.0-CAPI-1.19.0","tile":"7/74/35","rings":354,"flagged":1,"isValid":0,"area":490306.5,"buffer0":508291.7248597234,"makeValid":501461.94971944636}
+{"geos": "3.14.1", "tile": "7/74/35", "isValid": false, "area": 490306.5, "buffer0": 490306.7248597234, "makeValid": 501461.94971944636}

@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Figure 3: rejoin of rings along the clip line (schematic). Same case as the test
+     "refine: a hole cut by the clip line does not overlap its shell on the line". -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470"
+     font-family="Helvetica, Arial, sans-serif" font-size="15">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1f3b73"/>
+    </marker>
+    <marker id="arrg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a7f37"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="470" fill="#ffffff"/>
+
+  <!-- ===================== panel (a) ===================== -->
+  <g transform="translate(30,60)">
+    <text x="0" y="-30" font-weight="bold">(a) Stock: each ring clipped alone</text>
+    <!-- parts of the rings outside the buffered tile box (dropped by the clipper) -->
+    <path d="M60,40 L10,40 L10,260 L60,260" fill="none" stroke="#9aa5b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <path d="M60,110 L25,110 L25,190 L60,190" fill="none" stroke="#9aa5b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <!-- clipped shell with the clipped hole (even-odd fill shows the intended area) -->
+    <path d="M60,40 L300,40 L300,260 L60,260 Z M60,110 L200,110 L200,190 L60,190 Z"
+          fill="#cfe0f7" fill-rule="evenodd" stroke="none"/>
+    <path d="M60,40 L300,40 L300,260 L60,260" fill="none" stroke="#1f3b73" stroke-width="2.5"/>
+    <path d="M60,190 L200,190 L200,110 L60,110" fill="none" stroke="#1f3b73" stroke-width="2.5"/>
+    <!-- the two runs on the clip line, drawn 4 px apart: in the tile they lie on top of each other -->
+    <line x1="56" y1="40" x2="56" y2="260" stroke="#1f3b73" stroke-width="2.5"/>
+    <line x1="64" y1="110" x2="64" y2="190" stroke="#1f3b73" stroke-width="2.5"/>
+    <line x1="60" y1="110" x2="60" y2="190" stroke="#d1242f" stroke-width="9" stroke-opacity="0.45"/>
+    <!-- clip line -->
+    <line x1="60" y1="0" x2="60" y2="300" stroke="#6e7781" stroke-width="1.5" stroke-dasharray="8 5"/>
+    <text x="66" y="296" fill="#6e7781" font-size="13">clip line</text>
+    <text x="74" y="152" fill="#d1242f" font-size="13">overlap</text>
+    <text x="215" y="155" fill="#1f3b73" font-size="13">hole</text>
+    <text x="230" y="70" fill="#1f3b73" font-size="13">shell</text>
+    <text x="0" y="330" font-size="13">Shell run and hole run lie on top of</text>
+    <text x="0" y="348" font-size="13">each other on the red band.</text>
+    <text x="0" y="366" font-size="13">The fill looks right, but the polygon</text>
+    <text x="0" y="384" font-size="13">is invalid for JTS IsValidOp.</text>
+  </g>
+
+  <!-- ===================== panel (b) ===================== -->
+  <g transform="translate(430,60)">
+    <text x="0" y="-30" font-weight="bold">(b) Cut into chains at the line</text>
+    <line x1="60" y1="0" x2="60" y2="300" stroke="#6e7781" stroke-width="1.5" stroke-dasharray="8 5"/>
+    <!-- shell chain -->
+    <path d="M60,40 L300,40 L300,260 L60,260" fill="none" stroke="#1f3b73" stroke-width="2.5"/>
+    <line x1="150" y1="40" x2="190" y2="40" stroke="#1f3b73" stroke-width="2.5" marker-end="url(#arr)"/>
+    <line x1="300" y1="130" x2="300" y2="170" stroke="#1f3b73" stroke-width="2.5" marker-end="url(#arr)"/>
+    <line x1="190" y1="260" x2="150" y2="260" stroke="#1f3b73" stroke-width="2.5" marker-end="url(#arr)"/>
+    <!-- hole chain -->
+    <path d="M60,190 L200,190 L200,110 L60,110" fill="none" stroke="#1f3b73" stroke-width="2.5"/>
+    <line x1="110" y1="190" x2="150" y2="190" stroke="#1f3b73" stroke-width="2.5" marker-end="url(#arr)"/>
+    <line x1="200" y1="165" x2="200" y2="135" stroke="#1f3b73" stroke-width="2.5" marker-end="url(#arr)"/>
+    <line x1="150" y1="110" x2="110" y2="110" stroke="#1f3b73" stroke-width="2.5" marker-end="url(#arr)"/>
+    <!-- chain ends on the line -->
+    <circle cx="60" cy="40" r="5" fill="#ffffff" stroke="#1f3b73" stroke-width="2"/>
+    <circle cx="60" cy="260" r="5" fill="#1f3b73"/>
+    <circle cx="60" cy="190" r="5" fill="#ffffff" stroke="#1f3b73" stroke-width="2"/>
+    <circle cx="60" cy="110" r="5" fill="#1f3b73"/>
+    <text x="10" y="44" font-size="13">s1</text>
+    <text x="10" y="264" font-size="13">e1</text>
+    <text x="10" y="194" font-size="13">s2</text>
+    <text x="10" y="114" font-size="13">e2</text>
+    <text x="0" y="330" font-size="13">The runs on the line are dropped.</text>
+    <text x="0" y="348" font-size="13">Each chain keeps its vertices and</text>
+    <text x="0" y="366" font-size="13">its direction along the ring.</text>
+    <text x="0" y="384" font-size="13">Open dot: chain start, filled: end.</text>
+  </g>
+
+  <!-- ===================== panel (c) ===================== -->
+  <g transform="translate(830,60)">
+    <text x="0" y="-30" font-weight="bold">(c) Joined along the line</text>
+    <line x1="60" y1="0" x2="60" y2="300" stroke="#6e7781" stroke-width="1.5" stroke-dasharray="8 5"/>
+    <path d="M60,40 L300,40 L300,260 L60,260 L60,190 L200,190 L200,110 L60,110 Z"
+          fill="#cfe0f7" stroke="#1f3b73" stroke-width="2.5" stroke-linejoin="round"/>
+    <!-- new runs on the line, from a chain end to the nearest chain start -->
+    <line x1="60" y1="260" x2="60" y2="190" stroke="#1a7f37" stroke-width="4"/>
+    <line x1="60" y1="110" x2="60" y2="40" stroke="#1a7f37" stroke-width="4"/>
+    <line x1="60" y1="240" x2="60" y2="206" stroke="#1a7f37" stroke-width="3" marker-end="url(#arrg)"/>
+    <line x1="60" y1="92" x2="60" y2="58" stroke="#1a7f37" stroke-width="3" marker-end="url(#arrg)"/>
+    <text x="68" y="232" fill="#1a7f37" font-size="13">e1 to s2</text>
+    <text x="68" y="84" fill="#1a7f37" font-size="13">e2 to s1</text>
+    <text x="0" y="330" font-size="13">From each chain end, follow the line</text>
+    <text x="0" y="348" font-size="13">to the nearest chain start. The result</text>
+    <text x="0" y="366" font-size="13">is one valid ring with the same area,</text>
+    <text x="0" y="384" font-size="13">and nothing inside the tile moved.</text>
+  </g>
+</svg>

@@ -1,0 +1,2231 @@
+diff --git a/src/definitions.ts b/src/definitions.ts
+index b904ddd..7c35163 100644
+--- a/src/definitions.ts
++++ b/src/definitions.ts
+@@ -77,6 +77,8 @@ export type GeoJSONVTOptions = {
+      * @default true
+      */
+     wrap?: boolean;
++    /** research only: polygon fix mode */
++    polygonFix?: 'none' | 'clean' | 'refine' | 'snap' | 'detect';
+     /**
+      * Enable Supercluster for point features. Each position of a MultiPoint feature is clustered as a point of its own.
+      * Other geometry types are left out.
+diff --git a/src/index.ts b/src/index.ts
+index 913841b..0e3cbae 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -6,13 +6,21 @@ import {GeoJSONVT} from './geojsonvt';
+ import {ClusterTileIndex} from './cluster-tile-index';
+ import {geoJSONToTile} from './geojson-to-tile';
+ import {GEOJSONVT_CLIP_START, GEOJSONVT_CLIP_END} from './tile';
++import {fixStats, resetFixStats, probeSnapShift, probeSnapShiftLog, PROBE_LOG_DATA} from './polygon-fix';
++import {setRoundCoords} from './transform';
+ 
+ export {
+     GeoJSONVT,
+     ClusterTileIndex as Supercluster,
+     geoJSONToTile,
+     GEOJSONVT_CLIP_START,
+-    GEOJSONVT_CLIP_END
++    GEOJSONVT_CLIP_END,
++    fixStats,
++    resetFixStats,
++    probeSnapShift,
++    probeSnapShiftLog,
++    PROBE_LOG_DATA,
++    setRoundCoords
+ }
+ 
+ export type {
+diff --git a/src/polygon-fix.test.ts b/src/polygon-fix.test.ts
+new file mode 100644
+index 0000000..e0d8a0b
+--- /dev/null
++++ b/src/polygon-fix.test.ts
+@@ -0,0 +1,105 @@
++import {test, expect} from 'vitest';
++import {fullSnapForTest} from './polygon-fix';
++import {GeoJSONVT} from '.';
++
++// proper crossings between any two segments of the output rings
++function crossings(rings: {ring: number[]}[]): number[][] {
++    const segs: number[][] = [];
++    for (const {ring} of rings) {
++        for (let k = 0; k + 3 < ring.length; k += 2) segs.push([ring[k], ring[k + 1], ring[k + 2], ring[k + 3]]);
++    }
++    const orient = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) =>
++        Math.sign((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
++    const out: number[][] = [];
++    for (let i = 0; i < segs.length; i++) {
++        for (let j = i + 1; j < segs.length; j++) {
++            const [ax, ay, bx, by] = segs[i], [cx, cy, dx, dy] = segs[j];
++            if (orient(ax, ay, bx, by, cx, cy) * orient(ax, ay, bx, by, dx, dy) < 0 &&
++                orient(cx, cy, dx, dy, ax, ay) * orient(cx, cy, dx, dy, bx, by) < 0) out.push([i, j]);
++        }
++    }
++    return out;
++}
++
++test('full snap: segments crossing exactly at a pixel corner stay apart', () => {
++    // two rings from Natural Earth land, tile 0/0/0: their diagonals cross at (3630.5, 2482.5),
++    // the corner of four hot pixels; with closed pixel squares the snapped rings crossed there again
++    const rings = [
++        {xs: [3630, 3631, 3630], ys: [2482, 2483, 2483], outer: true},
++        {xs: [3630, 3630, 3631, 3631, 3630], ys: [2482, 2481, 2481, 2482, 2483], outer: true}
++    ];
++    const out = fullSnapForTest(rings);
++    expect(out.length).toBeGreaterThan(0);
++    for (const {ring} of out) for (const v of ring) expect(Number.isInteger(v)).toBe(true);
++    expect(crossings(out)).toEqual([]);
++});
++
++test('full snap: a simple ring comes back unchanged in shape', () => {
++    const out = fullSnapForTest([{xs: [0, 10, 10, 0], ys: [0, 0, 10, 10], outer: true}]);
++    expect(out.length).toBe(1);
++    expect(crossings(out)).toEqual([]);
++    expect(out[0].ring.length).toBe(10);
++});
++
++// runs of the output rings along the vertical line x = c that overlap each other
++function overlapsOnLine(rings: number[][][], c: number): number {
++    const runs: number[][] = [];
++    for (const ring of rings) {
++        for (let k = 0; k + 1 < ring.length; k++) {
++            const [ax, ay] = ring[k], [bx, by] = ring[k + 1];
++            if (ax === c && bx === c && ay !== by) runs.push([Math.min(ay, by), Math.max(ay, by)]);
++        }
++    }
++    let n = 0;
++    for (let i = 0; i < runs.length; i++) {
++        for (let j = i + 1; j < runs.length; j++) {
++            if (Math.min(runs[i][1], runs[j][1]) > Math.max(runs[i][0], runs[j][0])) n++;
++        }
++    }
++    return n;
++}
++
++function signedArea(rings: number[][][]): number {
++    let s = 0;
++    for (const ring of rings) {
++        for (let k = 0; k + 1 < ring.length; k++) s += ring[k][0] * ring[k + 1][1] - ring[k + 1][0] * ring[k][1];
++    }
++    return s / 2;
++}
++
++test('refine: a hole cut by the clip line does not overlap its shell on the line', () => {
++    // tile 1/1/1 starts at lon 0, its left clip line (buffer 64 of 4096) is at lon -2.8125.
++    // Both the shell and the hole cross that line, so geojson-vt clips each ring to a run
++    // along the line, and the run of the hole lies on top of the run of the shell.
++    const data = {
++        type: 'Feature' as const, properties: {},
++        geometry: {type: 'Polygon' as const, coordinates: [
++            [[-20, -10], [-20, -40], [20, -40], [20, -10], [-20, -10]],
++            [[-10, -20], [5, -20], [5, -30], [-10, -30], [-10, -20]]
++        ]}
++    };
++    const tileOf = (polygonFix: 'none' | 'refine' | 'snap') => {
++        const tile = new GeoJSONVT(data, {polygonFix, maxZoom: 1}).getTile(1, 1, 1);
++        return tile.features[0].geometry as number[][][];
++    };
++    const none = tileOf('none'), refine = tileOf('refine'), snap = tileOf('snap');
++    expect(overlapsOnLine(none, -64)).toBeGreaterThan(0);
++    expect(overlapsOnLine(refine, -64)).toBe(0);
++    expect(overlapsOnLine(snap, -64)).toBe(0);
++    // the hole is still there: the same area as the plain clip
++    expect(Math.abs(signedArea(refine))).toBe(Math.abs(signedArea(none)));
++    expect(Math.abs(signedArea(snap))).toBe(Math.abs(signedArea(none)));
++});
++
++test('detect: a self-intersecting polygon is flagged and not changed, a square is not flagged', () => {
++    const bowtie = {type: 'Feature' as const, properties: {}, geometry: {type: 'Polygon' as const,
++        coordinates: [[[-10, -10], [30, 30], [30, -10], [-10, 10], [-10, -10]]]}};
++    const square = {type: 'Feature' as const, properties: {}, geometry: {type: 'Polygon' as const,
++        coordinates: [[[20, 20], [30, 20], [30, 30], [20, 30], [20, 20]]]}};
++    const opts = {polygonFix: 'detect' as const, indexMaxZoom: 0};
++    const det = new GeoJSONVT({type: 'FeatureCollection', features: [bowtie, square]}, opts).getTile(0, 0, 0);
++    const off = new GeoJSONVT({type: 'FeatureCollection', features: [bowtie, square]}, {indexMaxZoom: 0}).getTile(0, 0, 0);
++    const flags = det.features.map(f => (f as unknown as {flag?: number}).flag || 0);
++    expect(flags).toEqual([1, 0]);
++    expect(det.features.map(f => f.geometry)).toEqual(off.features.map(f => f.geometry));
++});
+diff --git a/src/polygon-fix.ts b/src/polygon-fix.ts
+new file mode 100644
+index 0000000..44debe4
+--- /dev/null
++++ b/src/polygon-fix.ts
+@@ -0,0 +1,1992 @@
++// Polygon fix for geojson-vt: conflict-driven vertex reinsertion + local snap rounding of residual conflicts
++// + rejoin of rings along the clip line. Off by default (option polygonFix).
++//
++// Pipeline for one polygon feature in one tile:
++//  1. keep vertices with Douglas-Peucker importance > sqTolerance (as stock geojson-vt),
++//     round them to the integer tile grid, cheap cleanup (duplicates, spikes, zero-area rings).
++//  2. 'refine': find conflicting segment pairs (cross, overlap, touch, backtrack) with exact
++//     integer predicates on a uniform grid. A conflicting segment that hides original vertices
++//     gets its most important hidden vertex back. Repeat until nothing refinable is left.
++//  3. 'snap': if conflicts are left that cannot be refined (both segments are original),
++//     snap rounding (Hobby 1999, Hershberger 2013: hot pixels at vertices and rounded crossing
++//     points, segments rerouted through the hot pixels they pass through), done LOCALLY in small
++//     windows around the residual conflicts. Changed rings are split at repeated vertices,
++//     rings in conflict with other rings are rebuilt from their edges (winding count, face
++//     tracing, holes to shells). A strict re-check runs after each pass, full snap rounding of
++//     the feature is the fallback. Only features with residual conflicts (or a hole outside
++//     its shell / a shell inside a shell) go through this step.
++//
++// mode 'clean'  : step 1 only
++// mode 'refine' : steps 1-2, plus the clip border fix (see fixBorder)
++// mode 'snap'   : steps 1-3, plus the clip border fix
++// mode 'detect' : step 1 and the tests only (conflicts, nesting, clip border), no repair; flags the
++//                 feature in the tile output (feature.flag = 1), for a hybrid with an external repair
++
++export type FixStats = {
++    features: number;
++    featuresChecked: number;
++    featuresWithConflict: number;
++    refineRounds: number;
++    addedVertices: number;
++    residualConflicts: number;
++    residualFeatures: number;
++    droppedRings: number;
++    snappedFeatures: number;
++    snapHotPixels: number;
++    snapRerouted: number;
++    snapInputRings: number;
++    snapOutputRings: number;
++    snapDroppedHoles: number;
++    snapBrokenWalks: number;
++    snapResidual: number;
++    nestingFeatures: number;
++    snapNestedShells: number;
++    snapLocal: number;
++    snapIterations: number;
++    snapGroupRebuilds: number;
++    snapFull: number;
++    snapFallback: number;
++    fullChecks: number;
++    dirtyChecks: number;
++    snapLostFeatures: number;
++    snapAreaBefore: number;
++    snapAreaAfter: number;
++    borderChecked: number;
++    borderFixed: number;
++    borderKept: number;
++    borderRebuilt: number;
++    // research probe (only with probeSnapShift(true)): how far step 3 moves the boundary
++    shiftFeatures: number;
++    shiftMaxOut: number; // max distance of an output vertex to the input boundary, grid units
++    shiftMaxIn: number; // max distance of an input vertex to the output boundary, grid units
++    shiftOutOver: number; // features with shiftMaxOut > sqrt(2)/2
++    shiftInOver: number; // features with shiftMaxIn > sqrt(2)/2
++};
++
++export const fixStats: FixStats = {
++    features: 0, featuresChecked: 0, featuresWithConflict: 0, refineRounds: 0,
++    addedVertices: 0, residualConflicts: 0, residualFeatures: 0, droppedRings: 0,
++    snappedFeatures: 0, snapHotPixels: 0, snapRerouted: 0, snapInputRings: 0, snapOutputRings: 0,
++    snapDroppedHoles: 0, snapBrokenWalks: 0, snapResidual: 0, nestingFeatures: 0, snapNestedShells: 0,
++    snapLocal: 0, snapIterations: 0, snapGroupRebuilds: 0, snapFull: 0, snapFallback: 0, fullChecks: 0, dirtyChecks: 0, snapLostFeatures: 0,
++    snapAreaBefore: 0, snapAreaAfter: 0, borderChecked: 0, borderFixed: 0, borderKept: 0, borderRebuilt: 0,
++    shiftFeatures: 0, shiftMaxOut: 0, shiftMaxIn: 0, shiftOutOver: 0, shiftInOver: 0
++};
++
++let PROBE = false;
++/** research probe: measure the boundary shift of step 3 in fixStats (output is not changed) */
++export function probeSnapShift(on: boolean) { PROBE = on; }
++
++function segDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
++    const dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
++    let t = l ? ((px - ax) * dx + (py - ay) * dy) / l : 0;
++    t = t < 0 ? 0 : t > 1 ? 1 : t;
++    const qx = ax + t * dx - px, qy = ay + t * dy - py;
++    return Math.sqrt(qx * qx + qy * qy);
++}
++// max over the vertices of A that are not vertices of B of the distance to the boundary of B
++function oneSide(AX: number[][], AY: number[][], BX: number[][], BY: number[][]): number {
++    const vb = new Set<number>();
++    for (let r = 0; r < BX.length; r++) for (let k = 0; k < BX[r].length; k++) vb.add(pkey(BX[r][k], BY[r][k]));
++    let mx = 0;
++    for (let r = 0; r < AX.length; r++) {
++        for (let k = 0; k < AX[r].length; k++) {
++            const x = AX[r][k], y = AY[r][k];
++            if (vb.has(pkey(x, y))) continue;
++            let d = Infinity;
++            for (let q = 0; q < BX.length && d > 0; q++) {
++                const xs = BX[q], ys = BY[q], m = xs.length;
++                for (let i = 0; i < m; i++) {
++                    const j = i + 1 === m ? 0 : i + 1;
++                    const e = segDist(x, y, xs[i], ys[i], xs[j], ys[j]);
++                    if (e < d) d = e;
++                }
++            }
++            if (d > mx && d < Infinity) mx = d;
++        }
++    }
++    return mx;
++}
++function probeShift(rs: Ring[], out: {ring: number[]; outer: boolean}[]) {
++    const IX = rs.map(r => r.kx), IY = rs.map(r => r.ky);
++    const OX: number[][] = [], OY: number[][] = [];
++    for (const {ring} of out) {
++        const xs: number[] = [], ys: number[] = [];
++        for (let k = 0; k + 3 < ring.length; k += 2) {
++            xs.push(Math.round(E * (ring[k] * Z2 - TX))); ys.push(Math.round(E * (ring[k + 1] * Z2 - TY)));
++        }
++        OX.push(xs); OY.push(ys);
++    }
++    const a = OX.length ? oneSide(OX, OY, IX, IY) : 0, b = OX.length ? oneSide(IX, IY, OX, OY) : 0;
++    fixStats.shiftFeatures++;
++    if (a > fixStats.shiftMaxOut) fixStats.shiftMaxOut = a;
++    if (b > fixStats.shiftMaxIn) fixStats.shiftMaxIn = b;
++    if (a > Math.SQRT1_2 + 1e-9) fixStats.shiftOutOver++;
++    if (b > Math.SQRT1_2 + 1e-9) fixStats.shiftInOver++;
++    if (PROBE_LOG && b > Math.SQRT1_2 + 1e-9) {
++        // per input ring: max distance, shared vertices with the output, area, outer
++        const info = IX.map((xs, r) => ({r, n: xs.length, outer: rs[r].outer, area: area2(xs, IY[r]) / 2,
++            d: oneSide([xs], [IY[r]], OX, OY), shared: sharedCount(xs, IY[r], OX, OY)})).filter(q => q.d > Math.SQRT1_2 + 1e-9);
++        PROBE_LOG.push({z: Math.log2(Z2), x: TX, y: TY, rings: IX.length, outRings: OX.length, a, b, info});
++    }
++}
++function sharedCount(xs: number[], ys: number[], OX: number[][], OY: number[][]): number {
++    const vo = new Set<number>();
++    for (let r = 0; r < OX.length; r++) for (let k = 0; k < OX[r].length; k++) vo.add(pkey(OX[r][k], OY[r][k]));
++    let c = 0;
++    for (let k = 0; k < xs.length; k++) if (vo.has(pkey(xs[k], ys[k]))) c++;
++    return c;
++}
++export const PROBE_LOG_DATA: unknown[] = [];
++let PROBE_LOG: unknown[] | null = null;
++export function probeSnapShiftLog(on: boolean) { PROBE_LOG = on ? PROBE_LOG_DATA : null; }
++
++export function resetFixStats() {
++    for (const k of Object.keys(fixStats) as (keyof FixStats)[]) fixStats[k] = 0;
++}
++
++type Ring = {
++    pts: ArrayLike<number>; // x, y, importance triplets (projected 0..1 space), closed
++    n: number; // number of points including the closing one
++    keep: number[]; // OPEN ring: increasing indices of kept points (closing point excluded)
++    kx: number[]; // rounded tile coordinates of kept points
++    ky: number[];
++    outer: boolean;
++    bx0: number; by0: number; bx1: number; by1: number; // extent of kx/ky (set by cleanRing)
++    area: number; // doubled signed integer area (set by cleanRing)
++    dirty: boolean; // refined in this round, cleanRing pending
++    ins: number[] | null; // positions of the vertices inserted in this round (ascending)
++};
++
++export type FixMode = 'clean' | 'refine' | 'snap' | 'detect';
++
++// research mode 'detect': step 1 and the detector only (fast conflict test, hole or shell
++// nesting test, clip line test), no repair. detectState.flag tells the caller whether the
++// feature just selected was flagged, for a hybrid "our detector + an external repair".
++export const detectState = {flag: false};
++
++const MAX_ROUNDS = 64;
++let E = 4096, Z2 = 1, TX = 0, TY = 0, LO = -64, HI = 4160;
++
++function fx(pts: ArrayLike<number>, i: number) { return E * (pts[3 * i] * Z2 - TX); }
++function fy(pts: ArrayLike<number>, i: number) { return E * (pts[3 * i + 1] * Z2 - TY); }
++
++/**
++ * @returns kept rings as closed flat [x, y, x, y, ...] arrays (projected space) with outer flag
++ */
++export function selectPolygonRings(
++    rings: ArrayLike<number>[], outer: boolean[], sqTolerance: number,
++    z: number, tx: number, ty: number, extent: number, mode: FixMode, buffer = 64
++): {ring: number[]; outer: boolean}[] {
++    BORDER_RS = null;
++    BORDER_SKIP = false;
++    if (mode === 'detect') {
++        detectState.flag = false;
++        const o = selectRings(rings, outer, sqTolerance, z, tx, ty, extent, mode, buffer);
++        if (!detectState.flag && o.length && detectBorder()) detectState.flag = true;
++        BORDER_RS = null;
++        return o;
++    }
++    const out = selectRings(rings, outer, sqTolerance, z, tx, ty, extent, mode, buffer);
++    return mode !== 'clean' && out.length && !BORDER_SKIP ? fixBorder(out) : out;
++}
++
++function selectRings(
++    rings: ArrayLike<number>[], outer: boolean[], sqTolerance: number,
++    z: number, tx: number, ty: number, extent: number, mode: FixMode, buffer: number
++): {ring: number[]; outer: boolean}[] {
++    fixStats.features++;
++    E = extent; Z2 = 1 << z; TX = tx; TY = ty; LO = -buffer; HI = extent + buffer;
++
++    const rs: Ring[] = [];
++    let dropHoles = false;
++    for (let r = 0; r < rings.length; r++) {
++        const pts = rings[r];
++        const n = pts.length / 3;
++        if (outer[r]) dropHoles = false;
++        else if (dropHoles) { fixStats.droppedRings++; continue; }
++        if (n < 4) { fixStats.droppedRings++; if (outer[r]) dropHoles = true; continue; }
++        let k = 1;
++        if (sqTolerance === 0) k = n - 1;
++        else for (let i = 1; i < n - 1; i++) if (pts[3 * i + 2] > sqTolerance) k++;
++        const keep: number[] = new Array(k), kx: number[] = new Array(k), ky: number[] = new Array(k);
++        for (let i = 0, t = 0; t < k; i++) {
++            if (i === 0 || sqTolerance === 0 || pts[3 * i + 2] > sqTolerance) {
++                keep[t] = i;
++                kx[t] = Math.round(E * (pts[3 * i] * Z2 - TX));
++                ky[t] = Math.round(E * (pts[3 * i + 1] * Z2 - TY));
++                t++;
++            }
++        }
++        const ring: Ring = {pts, n, keep, kx, ky, outer: outer[r], bx0: 0, by0: 0, bx1: 0, by1: 0, area: 0, dirty: false, ins: null};
++        if (cleanRing(ring)) rs.push(ring);
++        else { fixStats.droppedRings++; if (outer[r]) dropHoles = true; }
++    }
++
++    if (mode === 'detect' && rs.length) {
++        fixStats.featuresChecked++;
++        const any = !quickNoConflict(rs) && (() => { const N = loadSegments(rs, true, null); return N >= 2 && sweepConflict(N); })();
++        if (any) { fixStats.featuresWithConflict++; detectState.flag = true; }
++        else if (rs.length > 1 && nestingProblem(rs)) { fixStats.nestingFeatures++; detectState.flag = true; }
++    } else if (mode !== 'clean' && rs.length) {
++        fixStats.featuresChecked++;
++        // Round 0 checks the whole feature. Later rounds check only the boxes around the segments
++        // that were refined (new segments stay inside them). When nothing is left there,
++        // one more full check gives the true residual set.
++        let residual = 0;
++        let rounds = 0;
++        let boxes: number[] | null = null;
++        let first = true;
++        // The closing full check can be skipped when every conflict found so far had a side
++        // that was refined (so it was replaced by segments inside the boxes, and its partner
++        // touches a box and is re-checked there) and the cleanup removed nothing.
++        // Then the last empty dirty check already covers everything that changed.
++        let needFull = false;
++        for (;;) {
++            const nc = findConflicts(rs, boxes);
++            if (first && nc) fixStats.featuresWithConflict++;
++            first = false;
++            if (!nc) { if (!boxes || !needFull) break; boxes = null; continue; }
++            if (rounds >= MAX_ROUNDS) { if (boxes) { boxes = null; continue; } residual = nc; break; }
++            const nb: number[] = [];
++            const refined = refineConflicts(rs, nc, nb);
++            if (!refined) { if (boxes) { boxes = null; continue; } residual = nc; break; }
++            if (refined < 0) needFull = true; // some pair had no refinable side
++            rounds++;
++            fixStats.refineRounds++;
++            fixStats.addedVertices += Math.abs(refined);
++            for (let i = rs.length - 1; i >= 0; i--) {
++                const r = rs[i];
++                if (!r.dirty) continue;
++                r.dirty = false;
++                if (stillClean(r)) continue;
++                const len = r.keep.length;
++                if (!cleanRing(r)) { rs.splice(i, 1); fixStats.droppedRings++; needFull = true; }
++                else if (r.keep.length !== len) needFull = true;
++            }
++            if (!rs.length) break;
++            boxes = nb;
++        }
++        if (residual) {
++            fixStats.residualFeatures++;
++            fixStats.residualConflicts += residual;
++            if (mode === 'snap') {
++                const o = snapResidual(rs, residual);
++                if (PROBE) probeShift(rs, o);
++                return o;
++            }
++            // refine: the rings still cross inside the box, so the chains are not simple and
++            // joining them along the clip line can make the fill worse. Keep the border as is.
++            BORDER_SKIP = true;
++        } else if (mode === 'snap' && rs.length > 1 && nestingProblem(rs)) {
++            // no crossings, but a hole is outside its shell or a shell lies inside another one
++            fixStats.nestingFeatures++;
++            fixStats.snappedFeatures++;
++            const fxs = rs.map(r => r.keep.map(i => fx(r.pts, i))), fys = rs.map(r => r.keep.map(i => fy(r.pts, i)));
++            let ab = 0;
++            for (const r of rs) ab += (r.outer ? 1 : -1) * Math.abs(area2(r.kx, r.ky)) / 2;
++            const o = fullSnap(fxs, fys, rs.map(r => r.outer), ab);
++            if (PROBE) probeShift(rs, o);
++            return o;
++        }
++    }
++
++    const out: {ring: number[]; outer: boolean}[] = [];
++    for (const ring of rs) {
++        // the same as pushing the kept points, closing the ring and orientByInt (ring.area is
++        // the integer area from the last cleanRing, and the ring has not changed since)
++        const {keep, pts} = ring;
++        const m = keep.length;
++        const flat: number[] = new Array(2 * m + 2);
++        const rev = ring.area > 0 === ring.outer;
++        flat[0] = pts[3 * keep[0]]; flat[1] = pts[3 * keep[0] + 1];
++        for (let a = 1; a < m; a++) {
++            const i = keep[rev ? m - a : a];
++            flat[2 * a] = pts[3 * i]; flat[2 * a + 1] = pts[3 * i + 1];
++        }
++        flat[2 * m] = flat[0]; flat[2 * m + 1] = flat[1];
++        out.push({ring: flat, outer: ring.outer});
++    }
++    BORDER_RS = rs;
++    return out;
++}
++
++// ---------------------------------------------------------------- clip border
++//
++// geojson-vt clips every ring to the buffered tile box on its own. Where a ring leaves the box
++// and comes back, the clipped ring runs along the clip line, and such runs can overlap each
++// other, or a vertex can sit inside a run, or a ring can pass one border point twice. That is
++// invalid (JTS: self-intersection on the clip line), although it lies in the buffer, outside
++// the visible tile. For such features the rings are cut into chains at the clip line (the
++// parts between runs along the line) and the chains are joined again along the box boundary,
++// as a polygon clipper does it (Weiler-Atherton, d3-geo clipRectangle): from the end of a
++// chain the boundary is followed, interior on the left, to the nearest start of a chain.
++// The chains themselves (everything inside the box) are not changed. Rings without runs on the
++// line stay as they are. If the result does not have the same area, the feature is kept.
++let BORDER_RS: Ring[] | null = null; // integer rings of the plain path, to skip the conversion
++let BORDER_SKIP = false; // refine left crossings: no border fix for this feature
++// detector only: the same test as fixBorder on the integer rings of the plain path
++function detectBorder(): boolean {
++    const rs = BORDER_RS;
++    if (!rs) return false;
++    let touch = false;
++    for (const r of rs) if (r.bx0 <= LO || r.by0 <= LO || r.bx1 >= HI || r.by1 >= HI) { touch = true; break; }
++    if (!touch) return false;
++    const RX: number[][] = [], RY: number[][] = [], RT: boolean[] = [];
++    for (const r of rs) {
++        RX.push(r.kx); RY.push(r.ky);
++        RT.push(r.bx0 <= LO || r.by0 <= LO || r.bx1 >= HI || r.by1 >= HI);
++    }
++    fixStats.borderChecked++;
++    return borderProblem(RX, RY, RT);
++}
++function fixBorder(out: {ring: number[]; outer: boolean}[]): {ring: number[]; outer: boolean}[] {
++    const RX: number[][] = [], RY: number[][] = [], RO: boolean[] = [], RT: boolean[] | null = BORDER_RS ? [] : null;
++    const rs = BORDER_RS;
++    BORDER_RS = null;
++    if (rs) {
++        let touch = false;
++        for (const r of rs) if (r.bx0 <= LO || r.by0 <= LO || r.bx1 >= HI || r.by1 >= HI) { touch = true; break; }
++        if (!touch) return out;
++        for (const r of rs) {
++            RX.push(r.kx); RY.push(r.ky); RO.push(r.outer);
++            RT.push(r.bx0 <= LO || r.by0 <= LO || r.bx1 >= HI || r.by1 >= HI);
++        }
++    } else {
++        // any vertex within one unit of a clip line
++        const lx = ((LO + 1) / E + TX) / Z2, hx = ((HI - 1) / E + TX) / Z2;
++        const ly = ((LO + 1) / E + TY) / Z2, hy = ((HI - 1) / E + TY) / Z2;
++        let touch = false;
++        for (let r = 0; r < out.length && !touch; r++) {
++            const ring = out[r].ring;
++            for (let k = 0; k < ring.length; k += 2) {
++                const x = ring[k], y = ring[k + 1];
++                if (x <= lx || x >= hx || y <= ly || y >= hy) { touch = true; break; }
++            }
++        }
++        if (!touch) return out;
++        for (const {ring, outer} of out) {
++            const m = ring.length / 2 - 1;
++            const xs: number[] = new Array(m), ys: number[] = new Array(m);
++            for (let k = 0; k < m; k++) {
++                xs[k] = Math.round(E * (ring[2 * k] * Z2 - TX));
++                ys[k] = Math.round(E * (ring[2 * k + 1] * Z2 - TY));
++            }
++            RX.push(xs); RY.push(ys); RO.push(outer);
++        }
++    }
++    fixStats.borderChecked++;
++    if (!borderProblem(RX, RY, RT)) return out;
++    let rings = rejoinBorder(RX, RY, RO);
++    // a chain touching the line at a vertex can meet a new run there: rebuild from net edges
++    if (rings && borderProblem(rings.map(r => r.xs), rings.map(r => r.ys), null)) rings = null;
++    if (!rings) { fixStats.borderRebuilt++; rings = rebuildBorder(RX, RY, RO); }
++    if (!rings) { fixStats.borderKept++; return out; }
++    fixStats.borderFixed++;
++    return outputIRings(rings);
++}
++
++// the slow way: split every run on a clip line at every vertex on that line, and rebuild the
++// rings from the net edges (rebuild): runs that go back and forth cancel
++function rebuildBorder(RX: number[][], RY: number[][], RO: boolean[]): IRing[] | null {
++    const P: number[][] = [[], [], [], []];
++    for (let r = 0; r < RX.length; r++) {
++        const xs = RX[r], ys = RY[r];
++        for (let k = 0; k < xs.length; k++) {
++            const x = xs[k], y = ys[k];
++            if (x === LO) P[0].push(y); else if (x === HI) P[1].push(y);
++            if (y === LO) P[2].push(x); else if (y === HI) P[3].push(x);
++        }
++    }
++    for (let l = 0; l < 4; l++) {
++        const a = P[l].sort((p, q) => p - q);
++        let w = 0;
++        for (let i = 0; i < a.length; i++) if (!w || a[i] !== a[w - 1]) a[w++] = a[i];
++        a.length = w;
++    }
++    const pathsX: number[][] = [], pathsY: number[][] = [];
++    let before = 0;
++    for (let r = 0; r < RX.length; r++) {
++        let xs = RX[r], ys = RY[r];
++        const m = xs.length;
++        if (m < 3) continue;
++        let ar = area2(xs, ys);
++        if ((ar > 0) !== RO[r]) { xs = xs.slice().reverse(); ys = ys.slice().reverse(); ar = -ar; }
++        before += ar;
++        const px: number[] = [], py: number[] = [];
++        for (let k = 0; k < m; k++) {
++            const t = k + 1 === m ? 0 : k + 1;
++            const x = xs[k], y = ys[k], x2 = xs[t], y2 = ys[t];
++            px.push(x); py.push(y);
++            let l = -1, a = 0, b = 0;
++            if (x === x2 && (x === LO || x === HI)) { l = x === LO ? 0 : 1; a = y; b = y2; }
++            else if (y === y2 && (y === LO || y === HI)) { l = y === LO ? 2 : 3; a = x; b = x2; }
++            if (l < 0 || a === b) continue;
++            // vertices of the line strictly between a and b, in the direction of the run
++            const pos = P[l];
++            let lo = 0, hi = pos.length;
++            const v0 = Math.min(a, b), v1 = Math.max(a, b);
++            while (lo < hi) { const mid = (lo + hi) >> 1; if (pos[mid] <= v0) lo = mid + 1; else hi = mid; }
++            let e = lo;
++            while (e < pos.length && pos[e] < v1) e++;
++            for (let q = 0; q < e - lo; q++) {
++                const v = a < b ? pos[lo + q] : pos[e - 1 - q];
++                if (l < 2) { px.push(x); py.push(v); } else { px.push(v); py.push(y); }
++            }
++        }
++        pathsX.push(px); pathsY.push(py);
++    }
++    const shells = rebuild(pathsX, pathsY);
++    const rings: IRing[] = [];
++    let after = 0;
++    for (const sh of shells) {
++        rings.push({xs: sh.xs, ys: sh.ys, outer: true, changed: true});
++        after += area2(sh.xs, sh.ys);
++        for (const h of sh.holes) { rings.push({xs: h.xs, ys: h.ys, outer: false, changed: true}); after += area2(h.xs, h.ys); }
++    }
++    if (after !== before || !rings.length) return null;
++    return rings;
++}
++
++// position on the box boundary, counted from (LO, LO) with the box interior on the left
++// (area2 > 0 order: bottom x up, right y up, top x down, left y down)
++function borderPos(x: number, y: number): number {
++    const L = HI - LO;
++    if (y === LO) return x - LO;
++    if (x === HI) return L + (y - LO);
++    if (y === HI) return 2 * L + (HI - x);
++    return 3 * L + (HI - y);
++}
++const VSEEN = new Set<number>();
++function repeatsVertex(xs: number[], ys: number[]): boolean {
++    VSEEN.clear();
++    for (let k = 0; k < xs.length; k++) {
++        const key = (xs[k] + 16384) * 65536 + (ys[k] + 16384);
++        if (VSEEN.has(key)) return true;
++        VSEEN.add(key);
++    }
++    return false;
++}
++function onClipLine(x: number, y: number, x2: number, y2: number): boolean {
++    return (x === x2 && (x === LO || x === HI)) || (y === y2 && (y === LO || y === HI));
++}
++function rejoinBorder(RX: number[][], RY: number[][], RO: boolean[]): IRing[] | null {
++    const shells: Loop[] = [], holes: Loop[] = [];
++    const CX: number[][] = [], CY: number[][] = [], S0: number[] = [], S1: number[] = [];
++    let before = 0, after = 0;
++    for (let r = 0; r < RX.length; r++) {
++        let xs = RX[r], ys = RY[r];
++        const m = xs.length;
++        if (m < 3) continue;
++        let a = area2(xs, ys);
++        if ((a > 0) !== RO[r]) { xs = xs.slice().reverse(); ys = ys.slice().reverse(); a = -a; }
++        before += a;
++        let k0 = -1;
++        for (let k = 0; k < m; k++) {
++            const t = k + 1 === m ? 0 : k + 1;
++            if (onClipLine(xs[k], ys[k], xs[t], ys[t])) { k0 = k; break; }
++        }
++        if (k0 < 0) {
++            after += a;
++            if (a > 0) shells.push(makeLoop(xs, ys, a / 2)); else if (a < 0) holes.push(makeLoop(xs, ys, -a / 2));
++            continue;
++        }
++        // chains: runs of segments off the clip line, starting after the run at k0
++        let cx: number[] | null = null, cy: number[] | null = null;
++        for (let q = 1; q <= m; q++) {
++            const k = (k0 + q) % m, t = (k + 1) % m;
++            const border = onClipLine(xs[k], ys[k], xs[t], ys[t]);
++            if (!border) {
++                if (!cx) { cx = [xs[k]]; cy = [ys[k]]; }
++                cx.push(xs[t]); cy!.push(ys[t]);
++            } else if (cx) {
++                CX.push(cx); CY.push(cy!);
++                S0.push(borderPos(cx[0], cy![0])); S1.push(borderPos(cx[cx.length - 1], cy![cy!.length - 1]));
++                cx = null; cy = null;
++            }
++        }
++        // a ring only along the line (the whole box or a flat run) adds no chain
++    }
++    const nc = CX.length;
++    if (!nc) return null;
++    // chain starts in boundary order
++    const ord: number[] = [];
++    for (let c = 0; c < nc; c++) ord.push(c);
++    ord.sort((p, q) => S0[p] - S0[q] || p - q);
++    const next: number[] = new Array(nc), used: boolean[] = new Array(nc).fill(false);
++    for (let c = 0; c < nc; c++) {
++        let lo = 0, hi = nc;
++        while (lo < hi) { const mid = (lo + hi) >> 1; if (S0[ord[mid]] < S1[c]) lo = mid + 1; else hi = mid; }
++        const n = ord[lo === nc ? 0 : lo];
++        if (used[n]) return null; // not a consistent boundary order
++        used[n] = true;
++        next[c] = n;
++    }
++    const L = HI - LO, per = 4 * L;
++    const cornerX = [LO, HI, HI, LO], cornerY = [LO, LO, HI, HI];
++    const seen: boolean[] = new Array(nc).fill(false);
++    for (let c0 = 0; c0 < nc; c0++) {
++        if (seen[c0]) continue;
++        const xs: number[] = [], ys: number[] = [];
++        let c = c0;
++        do {
++            seen[c] = true;
++            const cx = CX[c], cy = CY[c];
++            for (let k = 0; k < cx.length; k++) {
++                const l = xs.length - 1;
++                if (l >= 0 && xs[l] === cx[k] && ys[l] === cy[k]) continue;
++                xs.push(cx[k]); ys.push(cy[k]);
++            }
++            const n = next[c];
++            // corners passed on the way from the end of c to the start of n
++            const d = (S0[n] - S1[c] + per) % per;
++            if (d > 0) {
++                let i = Math.floor(S1[c] / L) + 1;
++                for (let j = 0; j < 4; j++, i++) {
++                    const t = (((i % 4) * L) - S1[c] + per) % per;
++                    if (t <= 0 || t >= d) break;
++                    xs.push(cornerX[i % 4]); ys.push(cornerY[i % 4]);
++                }
++            }
++            c = n;
++        } while (c !== c0 && !seen[c]);
++        if (c !== c0) return null;
++        let m = xs.length;
++        while (m > 1 && xs[m - 1] === xs[0] && ys[m - 1] === ys[0]) { xs.pop(); ys.pop(); m--; }
++        if (m < 3) continue;
++        const a = area2(xs, ys);
++        if (a === 0) continue;
++        // chains of different rings that touched at a vertex are now one ring touching itself
++        if (c0 !== next[c0] && repeatsVertex(xs, ys)) return null;
++        after += a;
++        if (a > 0) shells.push(makeLoop(xs, ys, a / 2)); else holes.push(makeLoop(xs, ys, -a / 2));
++    }
++    if (after !== before) return null;
++    const live = nestLoops(shells, holes);
++    const rings: IRing[] = [];
++    let kept = 0;
++    for (const sh of live) {
++        rings.push({xs: sh.xs, ys: sh.ys, outer: true, changed: true});
++        kept += 2 * sh.area;
++        for (const h of sh.holes) { rings.push({xs: h.xs, ys: h.ys, outer: false, changed: true}); kept -= 2 * h.area; }
++    }
++    if (kept !== before || !rings.length) return null; // a hole without a shell or a covered shell
++    return rings;
++}
++
++// overlapping runs on a clip line, a vertex inside a run, or a ring passing one border point twice
++const BIL: number[][] = [[], [], [], []], BIH: number[][] = [[], [], [], []], BPT: number[][] = [[], [], [], []];
++function borderProblem(RX: number[][], RY: number[][], touch: boolean[] | null): boolean {
++    const IL = BIL, IH = BIH, PT = BPT;
++    for (let l = 0; l < 4; l++) { IL[l].length = 0; IH[l].length = 0; PT[l].length = 0; }
++    for (let r = 0; r < RX.length; r++) {
++        if (touch && !touch[r]) continue; // ring box away from the clip lines
++        const xs = RX[r], ys = RY[r], m = xs.length;
++        for (let k = 0; k < m; k++) {
++            const t = k + 1 === m ? 0 : k + 1;
++            const x = xs[k], y = ys[k], x2 = xs[t], y2 = ys[t];
++            if (x === LO || x === HI) {
++                const l = x === LO ? 0 : 1;
++                PT[l].push(r * 65536 + (y + 16384));
++                if (x2 === x && y2 !== y) { IL[l].push(Math.min(y, y2)); IH[l].push(Math.max(y, y2)); }
++            }
++            if (y === LO || y === HI) {
++                const l = y === LO ? 2 : 3;
++                PT[l].push(r * 65536 + (x + 16384));
++                if (y2 === y && x2 !== x) { IL[l].push(Math.min(x, x2)); IH[l].push(Math.max(x, x2)); }
++            }
++        }
++    }
++    for (let l = 0; l < 4; l++) {
++        const pts = PT[l];
++        if (pts.length < 2) continue;
++        // one ring at one border point twice
++        pts.sort((p, q) => p - q);
++        for (let i = 1; i < pts.length; i++) if (pts[i] === pts[i - 1]) return true;
++        const n = IL[l].length;
++        if (!n) continue;
++        const ord: number[] = new Array(n);
++        for (let i = 0; i < n; i++) ord[i] = i;
++        ord.sort((p, q) => IL[l][p] - IL[l][q]);
++        const lo: number[] = new Array(n), mx: number[] = new Array(n);
++        let m = -Infinity;
++        for (let i = 0; i < n; i++) {
++            lo[i] = IL[l][ord[i]];
++            // runs overlap with positive length
++            if (lo[i] < m) return true;
++            if (IH[l][ord[i]] > m) m = IH[l][ord[i]];
++            mx[i] = m;
++        }
++        // a vertex strictly inside a run
++        for (const key of pts) {
++            const p = key % 65536 - 16384;
++            let a = 0, b = n;
++            while (a < b) { const mid = (a + b) >> 1; if (lo[mid] < p) a = mid + 1; else b = mid; }
++            if (a > 0 && mx[a - 1] > p) return true;
++        }
++    }
++    return false;
++}
++
++// Rings come out already wound (the caller must not rewind them in float space): the winding is
++// taken from the ROUNDED coordinates, because rounding can flip the orientation of a thin ring,
++// and then the renderer takes an island for a hole. Same convention as rewind() in tile.ts.
++function orientByInt(flat: number[], xs: number[], ys: number[], outer: boolean) {
++    let area = 0;
++    for (let a = 0, b = xs.length - 1; a < xs.length; b = a++) area += (xs[a] - xs[b]) * (ys[a] + ys[b]);
++    if (area > 0 !== outer) return;
++    for (let i = 0, len = flat.length; i < len / 2; i += 2) {
++        const x = flat[i], y = flat[i + 1];
++        flat[i] = flat[len - 2 - i]; flat[i + 1] = flat[len - 1 - i];
++        flat[len - 2 - i] = x; flat[len - 1 - i] = y;
++    }
++}
++
++// ---------------------------------------------------------------- cleanup
++
++function isSpike(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean {
++    const abx = bx - ax, aby = by - ay, cbx = bx - cx, cby = by - cy;
++    if (abx * cby - aby * cbx !== 0) return false;
++    return abx * cbx + aby * cby > 0; // B-A and B-C point the same way: backtrack (also A == C)
++}
++
++// One stack pass: drop consecutive duplicates and spikes (cascading), then fix the wrap-around.
++// Returns false if fewer than 3 points or zero area are left.
++function cleanRing(ring: Ring): boolean {
++    const keep = ring.keep, kx = ring.kx, ky = ring.ky;
++    const m = keep.length;
++    let t = 0;
++    for (let a = 0; a < m; a++) {
++        keep[t] = keep[a]; kx[t] = kx[a]; ky[t] = ky[a]; t++;
++        while (t >= 2) {
++            if (kx[t - 1] === kx[t - 2] && ky[t - 1] === ky[t - 2]) { t--; continue; }
++            if (t >= 3 && isSpike(kx[t - 3], ky[t - 3], kx[t - 2], ky[t - 2], kx[t - 1], ky[t - 1])) {
++                keep[t - 2] = keep[t - 1]; kx[t - 2] = kx[t - 1]; ky[t - 2] = ky[t - 1]; t--; continue;
++            }
++            break;
++        }
++    }
++    let s = 0;
++    while (t - s >= 3) {
++        if (kx[t - 1] === kx[s] && ky[t - 1] === ky[s]) { t--; continue; }
++        if (isSpike(kx[t - 2], ky[t - 2], kx[t - 1], ky[t - 1], kx[s], ky[s])) { t--; continue; }
++        if (isSpike(kx[t - 1], ky[t - 1], kx[s], ky[s], kx[s + 1], ky[s + 1])) { s++; continue; }
++        break;
++    }
++    keep.length = t; kx.length = t; ky.length = t;
++    if (s) { keep.splice(0, s); kx.splice(0, s); ky.splice(0, s); }
++    const len = keep.length;
++    if (len < 3) return false;
++    let area = 0, x0 = kx[0], y0 = ky[0], x1 = x0, y1 = y0;
++    for (let a = 0, b = len - 1; a < len; b = a++) {
++        const x = kx[a], y = ky[a];
++        area += (x - kx[b]) * (y + ky[b]);
++        if (x < x0) x0 = x; else if (x > x1) x1 = x;
++        if (y < y0) y0 = y; else if (y > y1) y1 = y;
++    }
++    ring.bx0 = x0; ring.by0 = y0; ring.bx1 = x1; ring.by1 = y1; ring.area = area;
++    return area !== 0;
++}
++
++// After refineConflicts: if no duplicate or spike involves an inserted vertex, cleanRing would
++// change nothing (all other triples are as before, and the ring was clean), so only the extent
++// and the area are updated. Integer arithmetic, so the area is exactly what cleanRing computes.
++function stillClean(ring: Ring): boolean {
++    const ins = ring.ins;
++    ring.ins = null;
++    if (!ins) return false;
++    const kx = ring.kx, ky = ring.ky, m = kx.length;
++    for (const p of ins) {
++        const p1 = p + 1 === m ? 0 : p + 1, p2 = p1 + 1 === m ? 0 : p1 + 1;
++        const q1 = p === 0 ? m - 1 : p - 1, q2 = q1 === 0 ? m - 1 : q1 - 1;
++        if (kx[p] === kx[p1] && ky[p] === ky[p1]) return false;
++        if (kx[p] === kx[q1] && ky[p] === ky[q1]) return false;
++        if (isSpike(kx[q2], ky[q2], kx[q1], ky[q1], kx[p], ky[p])) return false;
++        if (isSpike(kx[q1], ky[q1], kx[p], ky[p], kx[p1], ky[p1])) return false;
++        if (isSpike(kx[p], ky[p], kx[p1], ky[p1], kx[p2], ky[p2])) return false;
++    }
++    let area = 0, x0 = ring.bx0, y0 = ring.by0, x1 = ring.bx1, y1 = ring.by1;
++    for (let a = 0, b = m - 1; a < m; b = a++) area += (kx[a] - kx[b]) * (ky[a] + ky[b]);
++    for (const p of ins) {
++        const x = kx[p], y = ky[p];
++        if (x < x0) x0 = x; if (x > x1) x1 = x;
++        if (y < y0) y0 = y; if (y > y1) y1 = y;
++    }
++    ring.bx0 = x0; ring.by0 = y0; ring.bx1 = x1; ring.by1 = y1; ring.area = area;
++    return area !== 0;
++}
++
++// ---------------------------------------------------------------- segment store and grid pair search
++
++let cap = 0;
++let X1 = new Float64Array(0), Y1 = new Float64Array(0), X2 = new Float64Array(0), Y2 = new Float64Array(0);
++// segment extents (filled by loadSegments)
++let BX0 = new Float64Array(0), BY0 = new Float64Array(0), BX1 = new Float64Array(0), BY1 = new Float64Array(0);
++let SR = new Int32Array(0), SS = new Int32Array(0), SM = new Int32Array(0), RF = new Int32Array(0);
++let SEGOFF = new Int32Array(0);
++function ensureSeg(n: number) {
++    if (n <= cap) return;
++    cap = Math.max(n, cap * 2, 1024);
++    const grow = <T extends Float64Array | Int32Array>(old: T, make: (k: number) => T): T => { const a = make(cap); a.set(old); return a; };
++    const f = (k: number) => new Float64Array(k), g = (k: number) => new Int32Array(k);
++    X1 = grow(X1, f); Y1 = grow(Y1, f); X2 = grow(X2, f); Y2 = grow(Y2, f);
++    BX0 = grow(BX0, f); BY0 = grow(BY0, f); BX1 = grow(BX1, f); BY1 = grow(BY1, f);
++    SR = grow(SR, g); SS = grow(SS, g); SM = grow(SM, g); RF = grow(RF, g);
++    SEGOFF = new Int32Array(cap + 1);
++}
++let CELLS = new Int32Array(4096);
++let CNT = new Int32Array(4096);
++let BUCKET = new Int32Array(4096);
++let PI = new Int32Array(256), PJ = new Int32Array(256);
++let nPairs = 0;
++function addPair(i: number, j: number) {
++    if (nPairs === PI.length) {
++        const a = new Int32Array(PI.length * 2); a.set(PI); PI = a;
++        const b = new Int32Array(PJ.length * 2); b.set(PJ); PJ = b;
++    }
++    PI[nPairs] = i; PJ[nPairs] = j; nPairs++;
++}
++
++// Calls test(i, j) (i < j not guaranteed) for every pair of segments 0..N-1 whose
++// pad-expanded extents share a grid cell. A pair may be reported more than once.
++function gridPairs(N: number, pad: number, test: (i: number, j: number) => void) {
++    if (N <= 32) { // small: all pairs with an extent check
++        const p2 = 2 * pad;
++        for (let i = 0; i < N; i++) {
++            const ix0 = Math.min(X1[i], X2[i]) - p2, ix1 = Math.max(X1[i], X2[i]) + p2;
++            const iy0 = Math.min(Y1[i], Y2[i]) - p2, iy1 = Math.max(Y1[i], Y2[i]) + p2;
++            for (let j = i + 1; j < N; j++) {
++                if (X1[j] < ix0 && X2[j] < ix0) continue;
++                if (X1[j] > ix1 && X2[j] > ix1) continue;
++                if (Y1[j] < iy0 && Y2[j] < iy0) continue;
++                if (Y1[j] > iy1 && Y2[j] > iy1) continue;
++                test(i, j);
++            }
++        }
++        return;
++    }
++    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, L = 0;
++    for (let i = 0; i < N; i++) {
++        const ax = X1[i], ay = Y1[i], bx = X2[i], by = Y2[i];
++        if (ax < minX) minX = ax; if (bx < minX) minX = bx; if (ax > maxX) maxX = ax; if (bx > maxX) maxX = bx;
++        if (ay < minY) minY = ay; if (by < minY) minY = by; if (ay > maxY) maxY = ay; if (by > maxY) maxY = by;
++        L += Math.max(Math.abs(bx - ax), Math.abs(by - ay));
++    }
++    const ox = minX - pad - 1, oy = minY - pad - 1;
++    const W = maxX - minX + 2 * pad + 2, H = maxY - minY + 2 * pad + 2;
++    let s = Math.max(4, 2 * L / N);
++    const s2 = Math.sqrt(W * H / (2 * N + 16));
++    if (s2 > s) s = s2;
++    const gw = Math.floor(W / s) + 1, gh = Math.floor(H / s) + 1;
++    const G = gw * gh;
++    const eps = 1e-7;
++
++    // cells along each segment (column strips), stored flat
++    let M = 0;
++    for (let i = 0; i < N; i++) {
++        SEGOFF[i] = M;
++        let x0 = X1[i], y0 = Y1[i], x1 = X2[i], y1 = Y2[i];
++        if (x0 > x1) { let tmp = x0; x0 = x1; x1 = tmp; tmp = y0; y0 = y1; y1 = tmp; }
++        const dx = x1 - x0, dy = y1 - y0;
++        const c0 = Math.floor((x0 - pad - eps - ox) / s), c1 = Math.floor((x1 + pad + eps - ox) / s);
++        for (let c = c0; c <= c1; c++) {
++            let xa = ox + c * s - pad - eps, xb = ox + (c + 1) * s + pad + eps;
++            if (xa < x0) xa = x0;
++            if (xb > x1) xb = x1;
++            let ya, yb;
++            if (dx === 0) { ya = y0; yb = y1; } else { ya = y0 + (xa - x0) * dy / dx; yb = y0 + (xb - x0) * dy / dx; }
++            const ylo = Math.min(ya, yb) - pad - eps, yhi = Math.max(ya, yb) + pad + eps;
++            let r0 = Math.floor((ylo - oy) / s), r1 = Math.floor((yhi - oy) / s);
++            if (r0 < 0) r0 = 0;
++            if (r1 > gh - 1) r1 = gh - 1;
++            for (let r = r0; r <= r1; r++) {
++                if (M === CELLS.length) { const a = new Int32Array(M * 2); a.set(CELLS); CELLS = a; }
++                CELLS[M++] = r * gw + c;
++            }
++        }
++    }
++    SEGOFF[N] = M;
++    if (CNT.length < G + 1) CNT = new Int32Array(Math.max(G + 1, CNT.length * 2));
++    CNT.fill(0, 0, G + 1);
++    for (let k = 0; k < M; k++) CNT[CELLS[k] + 1]++;
++    for (let g = 0; g < G; g++) CNT[g + 1] += CNT[g];
++    if (BUCKET.length < M) BUCKET = new Int32Array(Math.max(M, BUCKET.length * 2));
++    for (let i = 0; i < N; i++) {
++        for (let k = SEGOFF[i]; k < SEGOFF[i + 1]; k++) BUCKET[CNT[CELLS[k]]++] = i;
++    }
++    // CNT[g] is now the end of bucket g, the start is CNT[g - 1]
++    const p2 = 2 * pad;
++    let start = 0;
++    for (let g = 0; g < G; g++) {
++        const end = CNT[g];
++        for (let a = start; a < end; a++) {
++            const i = BUCKET[a];
++            const ix0 = Math.min(X1[i], X2[i]) - p2, ix1 = Math.max(X1[i], X2[i]) + p2;
++            const iy0 = Math.min(Y1[i], Y2[i]) - p2, iy1 = Math.max(Y1[i], Y2[i]) + p2;
++            for (let b = a + 1; b < end; b++) {
++                const j = BUCKET[b];
++                if (X1[j] < ix0 && X2[j] < ix0) continue;
++                if (X1[j] > ix1 && X2[j] > ix1) continue;
++                if (Y1[j] < iy0 && Y2[j] < iy0) continue;
++                if (Y1[j] > iy1 && Y2[j] > iy1) continue;
++                test(i, j);
++            }
++        }
++        start = end;
++    }
++}
++
++// gridPairs with pad 0 and the integer conflict test written in (the hot path of every tile).
++// Same cells and the same pair order as gridPairs(N, 0, test) with intConflict + dedup. Rings are clean here (no
++// duplicates, no spikes, at least 3 points), so two neighbouring segments of one ring never conflict.
++// bucket-ordered copies of the segment extents (integer coordinates in gridConflicts)
++let QX0 = new Int32Array(0), QY0 = new Int32Array(0), QX1 = new Int32Array(0), QY1 = new Int32Array(0);
++function gridConflicts(N: number) {
++    if (N <= 32) { // small: all pairs with an extent check
++        for (let i = 0; i < N; i++) {
++            const ix0 = BX0[i], ix1 = BX1[i], iy0 = BY0[i], iy1 = BY1[i];
++            for (let j = i + 1; j < N; j++) {
++                if (BX1[j] < ix0 || BX0[j] > ix1 || BY1[j] < iy0 || BY0[j] > iy1) continue;
++                if (conflictPair(i, j)) recordPair(i, j);
++            }
++        }
++        return;
++    }
++    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, L = 0;
++    for (let i = 0; i < N; i++) {
++        const x0 = BX0[i], y0 = BY0[i], x1 = BX1[i], y1 = BY1[i];
++        if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
++        if (y0 < minY) minY = y0; if (y1 > maxY) maxY = y1;
++        L += Math.max(x1 - x0, y1 - y0);
++    }
++    const ox = minX - 1, oy = minY - 1;
++    const W = maxX - minX + 2, H = maxY - minY + 2;
++    let s = Math.max(4, 2 * L / N);
++    const s2 = Math.sqrt(W * H / (2 * N + 16));
++    if (s2 > s) s = s2;
++    const gw = Math.floor(W / s) + 1, gh = Math.floor(H / s) + 1;
++    const G = gw * gh;
++    const eps = 1e-7;
++
++    // cells along each segment (column strips), stored flat; a cell set only needs to cover the
++    // segment, so slightly different rounding than gridPairs is fine
++    let M = 0;
++    if (CELLS.length < 4 * N) CELLS = new Int32Array(8 * N);
++    for (let i = 0; i < N; i++) {
++        SEGOFF[i] = M;
++        let x0 = X1[i], y0 = Y1[i], x1 = X2[i], y1 = Y2[i];
++        if (x0 > x1) { let tmp = x0; x0 = x1; x1 = tmp; tmp = y0; y0 = y1; y1 = tmp; }
++        const c0 = Math.floor((x0 - eps - ox) / s), c1 = Math.floor((x1 + eps - ox) / s);
++        if (c0 === c1) { // the common case: one column
++            let r0 = Math.floor(((y0 < y1 ? y0 : y1) - eps - oy) / s), r1 = Math.floor(((y0 < y1 ? y1 : y0) + eps - oy) / s);
++            if (r0 < 0) r0 = 0;
++            if (r1 > gh - 1) r1 = gh - 1;
++            if (M + r1 - r0 + 1 > CELLS.length) { const a = new Int32Array((M + r1 - r0 + 1) * 2); a.set(CELLS); CELLS = a; }
++            for (let r = r0; r <= r1; r++) CELLS[M++] = r * gw + c0;
++            continue;
++        }
++        const dx = x1 - x0, dy = y1 - y0;
++        for (let c = c0; c <= c1; c++) {
++            let xa = ox + c * s - eps, xb = ox + (c + 1) * s + eps;
++            if (xa < x0) xa = x0;
++            if (xb > x1) xb = x1;
++            // dx can be 0 here: a vertical segment on a column border spans two columns
++            const ya = dx === 0 ? y0 : y0 + (xa - x0) * dy / dx, yb = dx === 0 ? y1 : y0 + (xb - x0) * dy / dx;
++            let r0 = Math.floor(((ya < yb ? ya : yb) - eps - oy) / s), r1 = Math.floor(((ya < yb ? yb : ya) + eps - oy) / s);
++            if (r0 < 0) r0 = 0;
++            if (r1 > gh - 1) r1 = gh - 1;
++            if (M + r1 - r0 + 1 > CELLS.length) { const a = new Int32Array((M + r1 - r0 + 1) * 2); a.set(CELLS); CELLS = a; }
++            for (let r = r0; r <= r1; r++) CELLS[M++] = r * gw + c;
++        }
++    }
++    SEGOFF[N] = M;
++    if (CNT.length < G + 1) CNT = new Int32Array(Math.max(G + 1, CNT.length * 2));
++    CNT.fill(0, 0, G + 1);
++    for (let k = 0; k < M; k++) CNT[CELLS[k] + 1]++;
++    for (let g = 0; g < G; g++) CNT[g + 1] += CNT[g];
++    if (BUCKET.length < M) BUCKET = new Int32Array(Math.max(M, BUCKET.length * 2));
++    if (QX0.length < M) {
++        const c = Math.max(M, QX0.length * 2);
++        QX0 = new Int32Array(c); QY0 = new Int32Array(c); QX1 = new Int32Array(c); QY1 = new Int32Array(c);
++    }
++    // the extents are copied in bucket order, so the pair loop reads memory in sequence
++    for (let k = 0, i = 0; k < M; k++) {
++        while (SEGOFF[i + 1] <= k) i++;
++        const q = CNT[CELLS[k]]++;
++        BUCKET[q] = i;
++        QX0[q] = BX0[i]; QY0[q] = BY0[i]; QX1[q] = BX1[i]; QY1[q] = BY1[i];
++    }
++    // CNT[g] is now the end of bucket g, the start is CNT[g - 1]
++    let start = 0;
++    for (let g = 0; g < G; g++) {
++        const end = CNT[g];
++        if (end - start < 2) { start = end; continue; }
++        for (let a = start; a < end; a++) {
++            const ix0 = QX0[a], ix1 = QX1[a], iy0 = QY0[a], iy1 = QY1[a];
++            for (let b = a + 1; b < end; b++) {
++                if (QX1[b] < ix0 || QX0[b] > ix1 || QY1[b] < iy0 || QY0[b] > iy1) continue;
++                const i = BUCKET[a], j = BUCKET[b];
++                if (conflictPair(i, j)) recordPair(i, j);
++            }
++        }
++        start = end;
++    }
++}
++
++// ---------------------------------------------------------------- integer conflicts
++
++function orient(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
++    const v = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
++    return v > 0 ? 1 : v < 0 ? -1 : 0;
++}
++function onSeg(ax: number, ay: number, bx: number, by: number, px: number, py: number): boolean {
++    return Math.min(ax, bx) <= px && px <= Math.max(ax, bx) && Math.min(ay, by) <= py && py <= Math.max(ay, by);
++}
++function segsIntersect(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, dx: number, dy: number): boolean {
++    const o1 = orient(ax, ay, bx, by, cx, cy);
++    const o2 = orient(ax, ay, bx, by, dx, dy);
++    const o3 = orient(cx, cy, dx, dy, ax, ay);
++    const o4 = orient(cx, cy, dx, dy, bx, by);
++    if (o1 !== o2 && o3 !== o4) return true;
++    if (o1 === 0 && onSeg(ax, ay, bx, by, cx, cy)) return true;
++    if (o2 === 0 && onSeg(ax, ay, bx, by, dx, dy)) return true;
++    if (o3 === 0 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
++    if (o4 === 0 && onSeg(cx, cy, dx, dy, bx, by)) return true;
++    return false;
++}
++
++function intConflict(i: number, j: number): boolean {
++    if (SR[i] === SR[j]) {
++        const m = SM[i];
++        const si = SS[i], sj = SS[j];
++        const d = Math.abs(si - sj);
++        if (d === 0) return false;
++        if (d === 1 || d === m - 1) {
++            let ax, ay, bx, by, cx, cy; // A-B-C with B shared
++            if ((si + 1) % m === sj) { ax = X1[i]; ay = Y1[i]; bx = X2[i]; by = Y2[i]; cx = X2[j]; cy = Y2[j]; }
++            else { ax = X1[j]; ay = Y1[j]; bx = X2[j]; by = Y2[j]; cx = X2[i]; cy = Y2[i]; }
++            if (m === 2) return true;
++            return isSpike(ax, ay, bx, by, cx, cy);
++        }
++    }
++    return segsIntersect(X1[i], Y1[i], X2[i], Y2[i], X1[j], Y1[j], X2[j], Y2[j]);
++}
++
++const seen = new Set<number>();
++let curN = 0;
++function conflictPair(i: number, j: number): boolean {
++    if (SR[i] === SR[j]) {
++        const d = SS[i] > SS[j] ? SS[i] - SS[j] : SS[j] - SS[i];
++        if (d <= 1 || d === SM[i] - 1) return false;
++    }
++    return segsIntersect(X1[i], Y1[i], X2[i], Y2[i], X1[j], Y1[j], X2[j], Y2[j]);
++}
++function recordPair(i: number, j: number) {
++    const key = i < j ? i * curN + j : j * curN + i;
++    if (seen.has(key)) return;
++    seen.add(key);
++    addPair(i, j);
++}
++
++// Fills PI/PJ with conflicting segment pairs of the kept rings, returns their number.
++// Segments lying on the clip box edge are left out (clipping artifacts, invisible).
++function loadSegments(rs: Ring[], skipBorder: boolean, boxes: number[] | null): number {
++    let ux0 = -Infinity, uy0 = -Infinity, ux1 = Infinity, uy1 = Infinity;
++    if (boxes) {
++        ux0 = uy0 = Infinity; ux1 = uy1 = -Infinity;
++        for (let k = 0; k < boxes.length; k += 4) {
++            if (boxes[k] < ux0) ux0 = boxes[k]; if (boxes[k + 1] < uy0) uy0 = boxes[k + 1];
++            if (boxes[k + 2] > ux1) ux1 = boxes[k + 2]; if (boxes[k + 3] > uy1) uy1 = boxes[k + 3];
++        }
++        prepBoxes(boxes);
++    }
++    let N = 0;
++    for (const r of rs) N += r.keep.length;
++    ensureSeg(N);
++    let n = 0;
++    for (let r = 0; r < rs.length; r++) {
++        const ring = rs[r];
++        if (boxes && (ring.bx1 < ux0 || ring.bx0 > ux1 || ring.by1 < uy0 || ring.by0 > uy1)) continue;
++        const {kx, ky} = ring;
++        const m = kx.length;
++        for (let s = 0; s < m; s++) {
++            const t = s + 1 === m ? 0 : s + 1;
++            const xa = kx[s], ya = ky[s], xb = kx[t], yb = ky[t];
++            if (skipBorder && ((xa === xb && (Math.abs(xa - LO) <= 1 || Math.abs(xa - HI) <= 1)) ||
++                (ya === yb && (Math.abs(ya - LO) <= 1 || Math.abs(ya - HI) <= 1)))) continue;
++            const sx0 = xa < xb ? xa : xb, sx1 = xa < xb ? xb : xa, sy0 = ya < yb ? ya : yb, sy1 = ya < yb ? yb : ya;
++            if (boxes) {
++                if (sx1 < ux0 || sx0 > ux1 || sy1 < uy0 || sy0 > uy1) continue;
++                if (!boxHit(sx0, sy0, sx1, sy1)) continue;
++            }
++            X1[n] = xa; Y1[n] = ya; X2[n] = xb; Y2[n] = yb;
++            BX0[n] = sx0; BY0[n] = sy0; BX1[n] = sx1; BY1[n] = sy1;
++            SR[n] = r; SS[n] = s; SM[n] = m; RF[n] = -2;
++            n++;
++        }
++    }
++    return n;
++}
++
++// Dirty boxes sorted by left edge, with a running maximum of the right edge, so a segment
++// is tested only against the boxes that can reach it (same answer as a pass over all boxes).
++let BXK = new Float64Array(0), BYK = new Float64Array(0), BXE = new Float64Array(0), BYE = new Float64Array(0), BMX = new Float64Array(0);
++let NB = 0;
++function prepBoxes(boxes: number[]) {
++    NB = boxes.length >> 2;
++    if (BXK.length < NB) {
++        const c = Math.max(NB, BXK.length * 2);
++        BXK = new Float64Array(c); BYK = new Float64Array(c); BXE = new Float64Array(c); BYE = new Float64Array(c); BMX = new Float64Array(c);
++    }
++    const order: number[] = new Array(NB);
++    for (let k = 0; k < NB; k++) order[k] = k;
++    order.sort((a, b) => boxes[4 * a] - boxes[4 * b]);
++    let mx = -Infinity;
++    for (let k = 0; k < NB; k++) {
++        const o = 4 * order[k];
++        BXK[k] = boxes[o]; BYK[k] = boxes[o + 1]; BXE[k] = boxes[o + 2]; BYE[k] = boxes[o + 3];
++        if (BXE[k] > mx) mx = BXE[k];
++        BMX[k] = mx;
++    }
++}
++function boxHit(x0: number, y0: number, x1: number, y1: number): boolean {
++    // boxes with a left edge <= x1 + 1
++    let lo = 0, hi = NB;
++    while (lo < hi) { const mid = (lo + hi) >> 1; if (BXK[mid] <= x1 + 1) lo = mid + 1; else hi = mid; }
++    for (let k = lo - 1; k >= 0; k--) {
++        if (BMX[k] < x0 - 1) break;
++        if (x0 > BXE[k] + 1 || y0 > BYE[k] + 1 || y1 < BYK[k] - 1) continue;
++        return true;
++    }
++    return false;
++}
++
++function findConflicts(rs: Ring[], boxes: number[] | null): number {
++    if (boxes) fixStats.dirtyChecks++; else fixStats.fullChecks++;
++    // research hook: run both checks and count disagreements
++    const verify = (globalThis as {__GVT_VERIFY_CHECK?: {checks?: number; mismatch?: number; mismatchQuick?: number}}).__GVT_VERIFY_CHECK;
++    nPairs = 0;
++    // most features have no conflict at all: answer that from the ring arrays directly
++    const quick = !boxes ? quickNoConflict(rs) : false;
++    if (quick && !verify) return 0;
++    const N = loadSegments(rs, true, boxes);
++    nPairs = 0;
++    if (N < 2) return 0;
++    const any = quick ? false : sweepConflict(N);
++    if (!any && !verify) return 0;
++    curN = N;
++    seen.clear();
++    gridConflicts(N);
++    if (verify) {
++        verify.checks = (verify.checks || 0) + 1;
++        if (any !== (nPairs > 0)) verify.mismatch = (verify.mismatch || 0) + 1;
++        if (!boxes && quick !== (nPairs === 0)) verify.mismatchQuick = (verify.mismatchQuick || 0) + 1;
++    }
++    return nPairs;
++}
++
++// ---------------------------------------------------------------- fast "no conflict" check
++//
++// True when the kept rings have no conflicting pair (the same pairs gridConflicts looks for:
++// two segments that touch, except neighbours of one ring, with the border segments skipped).
++// Segments are sorted by their left x and swept from left to right; only pairs whose boxes
++// overlap are tested. Vertices of all rings go into flat arrays with the index of the next
++// vertex of the ring, so neighbours are found without ring and position numbers. If the
++// answer is "maybe" (a conflict, or coordinates too large for the packed sort key), the
++// usual loadSegments + gridConflicts path lists the pairs, so the output does not change.
++// sorts n packed keys ((x + 8192) << 17 | number) by value: insertion sort for short lists,
++// else two counting passes over the 14 bits of x (stable, so equal x keep number order)
++let FT = new Int32Array(256);
++const RC = new Int32Array(128);
++function sortKeys(keys: Int32Array, n: number): Int32Array {
++    if (n <= 48) {
++        for (let a = 1; a < n; a++) {
++            const k = keys[a];
++            let b = a - 1;
++            while (b >= 0 && keys[b] > k) { keys[b + 1] = keys[b]; b--; }
++            keys[b + 1] = k;
++        }
++        return keys;
++    }
++    if (FT.length < n) FT = new Int32Array(Math.max(n, FT.length * 2));
++    let src: Int32Array = keys, dst: Int32Array = FT;
++    for (let shift = 17; shift < 31; shift += 7) {
++        RC.fill(0);
++        for (let a = 0; a < n; a++) RC[(src[a] >>> shift) & 127]++;
++        for (let c = 0, sum = 0; c < 128; c++) { const t = RC[c]; RC[c] = sum; sum += t; }
++        for (let a = 0; a < n; a++) { const k = src[a]; dst[RC[(k >>> shift) & 127]++] = k; }
++        const t = src; src = dst; dst = t;
++    }
++    return src; // two passes: back in keys
++}
++
++let PX = new Int32Array(256), PY = new Int32Array(256), NXT = new Int32Array(256), FK = new Int32Array(256);
++let FB = new Int32Array(1536);
++function quickNoConflict(rs: Ring[]): boolean {
++    let V = 0;
++    for (let r = 0; r < rs.length; r++) V += rs[r].kx.length;
++    if (V >= 131072) return false;
++    if (rs.length === 1 && V <= 3) return true; // all pairs are neighbours
++    if (PX.length < V) {
++        const c = Math.max(V, PX.length * 2);
++        PX = new Int32Array(c); PY = new Int32Array(c); NXT = new Int32Array(c); FK = new Int32Array(c);
++        FB = new Int32Array(6 * c);
++    }
++    let n = 0;
++    for (let r = 0; r < rs.length; r++) {
++        const {kx, ky} = rs[r];
++        const m = kx.length, base = n;
++        for (let s = 0; s < m; s++, n++) {
++            const x = kx[s], y = ky[s];
++            // integer coordinates within the packed key range only, else the usual path
++            if (!(x >= -8192 && x < 8192 && y >= -8192 && y < 8192) || (x | 0) !== x || (y | 0) !== y) return false;
++            PX[n] = x; PY[n] = y; NXT[n] = n + 1;
++        }
++        if (m) NXT[n - 1] = base;
++    }
++    let nk = 0;
++    for (let i = 0; i < V; i++) {
++        const t = NXT[i];
++        const xa = PX[i], ya = PY[i], xb = PX[t], yb = PY[t];
++        if ((xa === xb && (Math.abs(xa - LO) <= 1 || Math.abs(xa - HI) <= 1)) ||
++            (ya === yb && (Math.abs(ya - LO) <= 1 || Math.abs(ya - HI) <= 1))) continue;
++        FK[nk++] = (((xa < xb ? xa : xb) + 8192) << 17) | i;
++    }
++    if (nk < 2) return true;
++    const keys = sortKeys(FK, nk);
++    // boxes in sweep order with the segment and its next vertex: x0, x1, y0, y1, i, next
++    const B = FB;
++    for (let a = 0, o = 0; a < nk; a++, o += 6) {
++        const i = keys[a] & 131071, t = NXT[i];
++        const xa = PX[i], ya = PY[i], xb = PX[t], yb = PY[t];
++        B[o] = xa < xb ? xa : xb; B[o + 1] = xa < xb ? xb : xa;
++        B[o + 2] = ya < yb ? ya : yb; B[o + 3] = ya < yb ? yb : ya;
++        B[o + 4] = i; B[o + 5] = t;
++    }
++    const end = 6 * nk;
++    for (let o = 0; o < end; o += 6) {
++        const x1 = B[o + 1], y0 = B[o + 2], y1 = B[o + 3], i = B[o + 4], ni = B[o + 5];
++        for (let q = o + 6; q < end; q += 6) {
++            if (B[q] > x1) break;
++            if (B[q + 3] < y0 || B[q + 2] > y1) continue;
++            const j = B[q + 4], nj = B[q + 5];
++            if (j === ni || i === nj) continue; // neighbours of one ring
++            if (segsIntersect(PX[i], PY[i], PX[ni], PY[ni], PX[j], PY[j], PX[nj], PY[nj])) return false;
++        }
++    }
++    return true;
++}
++
++// sort-and-sweep: any conflicting pair at all. Segments are sorted by their low end along the
++// longer side of the feature box and swept; only pairs whose boxes overlap are tested.
++let SK = new Int32Array(256);
++function sweepConflict(N: number): boolean {
++    if (N >= 131072) return true;
++    if (SK.length < N) SK = new Int32Array(Math.max(N, SK.length * 2));
++    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
++    for (let i = 0; i < N; i++) {
++        if (BX0[i] < minX) minX = BX0[i];
++        if (BX1[i] > maxX) maxX = BX1[i];
++        if (BY0[i] < minY) minY = BY0[i];
++        if (BY1[i] > maxY) maxY = BY1[i];
++    }
++    const alongX = maxX - minX >= maxY - minY;
++    const A0 = alongX ? BX0 : BY0, A1 = alongX ? BX1 : BY1, C0 = alongX ? BY0 : BX0, C1 = alongX ? BY1 : BX1;
++    const lo = alongX ? minX : minY, hi = alongX ? maxX : maxY;
++    if (!(hi - lo < 16000)) return true;
++    for (let i = 0; i < N; i++) SK[i] = ((A0[i] - lo) << 17) | i;
++    const keys = sortKeys(SK, N);
++    for (let a = 0; a < N; a++) {
++        const i = keys[a] & 131071;
++        const x1 = A1[i], y0 = C0[i], y1 = C1[i];
++        for (let b = a + 1; b < N; b++) {
++            const j = keys[b] & 131071;
++            if (A0[j] > x1) break;
++            if (C1[j] < y0 || C0[j] > y1) continue;
++            if (conflictPair(i, j)) return true;
++        }
++    }
++    return false;
++}
++// Most important hidden vertex of segment s whose rounded position differs from both ends, or -1.
++function refinable(ring: Ring, s: number): number {
++    const keep = ring.keep, m = keep.length;
++    const a = keep[s], b = s + 1 === m ? keep[0] : keep[s + 1];
++    const ax = ring.kx[s], ay = ring.ky[s];
++    const t = s + 1 === m ? 0 : s + 1;
++    const bx = ring.kx[t], by = ring.ky[t];
++    const pts = ring.pts;
++    let best = -1, bestImp = -1;
++    const visit = (i: number) => {
++        const imp = pts[3 * i + 2];
++        if (imp <= bestImp) return;
++        const x = Math.round(fx(pts, i)), y = Math.round(fy(pts, i));
++        if ((x === ax && y === ay) || (x === bx && y === by)) return;
++        bestImp = imp; best = i;
++    };
++    if (b > a) {
++        for (let i = a + 1; i < b; i++) visit(i);
++    } else { // closing segment: a+1 .. n-2, then 0 .. b-1 (point n-1 is point 0)
++        for (let i = a + 1; i < ring.n - 1; i++) visit(i);
++        for (let i = 0; i < b; i++) visit(i);
++    }
++    return best;
++}
++
++// box of segment s with all its hidden vertices (rounded), appended to boxes
++function hiddenBox(ring: Ring, s: number, boxes: number[]) {
++    const keep = ring.keep, m = keep.length, pts = ring.pts;
++    const t = s + 1 === m ? 0 : s + 1;
++    let x0 = Math.min(ring.kx[s], ring.kx[t]), x1 = Math.max(ring.kx[s], ring.kx[t]);
++    let y0 = Math.min(ring.ky[s], ring.ky[t]), y1 = Math.max(ring.ky[s], ring.ky[t]);
++    const a = keep[s], b = keep[t];
++    const visit = (i: number) => {
++        const x = fx(pts, i), y = fy(pts, i);
++        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
++    };
++    if (b > a) for (let i = a + 1; i < b; i++) visit(i);
++    else { for (let i = a + 1; i < ring.n - 1; i++) visit(i); for (let i = 0; i < b; i++) visit(i); }
++    boxes.push(Math.floor(x0) - 1, Math.floor(y0) - 1, Math.ceil(x1) + 1, Math.ceil(y1) + 1);
++}
++
++function refOf(rs: Ring[], i: number): number {
++    if (RF[i] === -2) RF[i] = refinable(rs[SR[i]], SS[i]);
++    return RF[i];
++}
++
++function refineConflicts(rs: Ring[], nc: number, boxes: number[]): number {
++    const toRefine = new Set<number>();
++    let stuck = false;
++    for (let p = 0; p < nc; p++) {
++        const i = PI[p], j = PJ[p];
++        const ri = refOf(rs, i), rj = refOf(rs, j);
++        if (ri >= 0) toRefine.add(i);
++        if (rj >= 0) toRefine.add(j);
++        if (ri < 0 && rj < 0) stuck = true;
++    }
++    if (!toRefine.size) return 0;
++    const perRing = new Map<number, {pos: number; idx: number}[]>();
++    for (const i of toRefine) {
++        let list = perRing.get(SR[i]);
++        if (!list) perRing.set(SR[i], list = []);
++        const ring = rs[SR[i]], s = SS[i], idx = RF[i];
++        // closing segment: a hidden vertex before the first kept one goes to the front
++        const pos = s + 1 === ring.keep.length && idx < ring.keep[0] ? 0 : s + 1;
++        list.push({pos, idx});
++        hiddenBox(ring, s, boxes);
++    }
++    let refined = 0;
++    for (const [r, list] of perRing) {
++        const ring = rs[r];
++        ring.dirty = true;
++        list.sort((a, b) => b.pos - a.pos); // from the back, so positions stay valid
++        // One merge instead of a splice per vertex; the same result as splicing the sorted
++        // list in order (equal positions end up in reverse list order).
++        const {keep, kx, ky, pts} = ring;
++        const m = keep.length, k = list.length;
++        const nk: number[] = new Array(m + k), nx: number[] = new Array(m + k), ny: number[] = new Array(m + k);
++        const ins: number[] = new Array(k);
++        let t = 0, a = 0;
++        for (let q = k - 1; q >= -1; q--) {
++            const pos = q >= 0 ? list[q].pos : m;
++            for (; a < pos; a++, t++) { nk[t] = keep[a]; nx[t] = kx[a]; ny[t] = ky[a]; }
++            if (q < 0) break;
++            const idx = list[q].idx;
++            nk[t] = idx; nx[t] = Math.round(fx(pts, idx)); ny[t] = Math.round(fy(pts, idx));
++            ins[k - 1 - q] = t++;
++        }
++        ring.keep = nk; ring.kx = nx; ring.ky = ny; ring.ins = ins;
++        refined += k;
++    }
++    return stuck ? -refined : refined;
++}
++
++// ---------------------------------------------------------------- snap rounding
++
++const OFF = 4096;
++function pkey(x: number, y: number) { return (x + OFF) * 16384 + (y + OFF); }
++
++// entry parameter of segment a-b into the square of half size h around (cx, cy), or -1.
++// Closed square for the local snap (its result is checked and redone if needed). Half-open
++// [cx - h, cx + h) x [cy - h, cy + h) for the full snap, as in snap rounding (Hobby): a point
++// belongs to exactly one pixel, the one Math.round gives. With closed squares a segment through a
++// pixel corner touched all four pixels there, and two segments crossing at the corner could be
++// rerouted through them in opposite order and cross again (Natural Earth land, tile 0/0/0,
++// point 3630.5 2482.5).
++function enterT(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, h: number, halfOpen = false): number {
++    let t0 = 0, t1 = 1;
++    const dx = bx - ax, dy = by - ay;
++    for (let k = 0; k < 4; k++) {
++        const p = k === 0 ? -dx : k === 1 ? dx : k === 2 ? -dy : dy;
++        const q = k === 0 ? ax - (cx - h) : k === 1 ? (cx + h) - ax : k === 2 ? ay - (cy - h) : (cy + h) - ay;
++        if (p === 0) { if (q < 0) return -1; continue; }
++        const r = q / p;
++        if (p < 0) { if (r > t1) return -1; if (r > t0) t0 = r; }
++        else { if (r < t0) return -1; if (r < t1) t1 = r; }
++    }
++    if (!halfOpen) return t0;
++    // the closed square is met on [t0, t1]; drop the parts on the right and top edges
++    if (dx === 0 && ax === cx + h) return -1; // along the right edge
++    if (dy === 0 && ay === cy + h) return -1; // along the top edge
++    if (t0 === t1) { // one point: a corner or an edge touch
++        if (dx !== 0 && ((cx + h) - ax) / dx === t0) return -1;
++        if (dy !== 0 && ((cy + h) - ay) / dy === t0) return -1;
++    }
++    return t0;
++}
++
++// integer ring after snapping, oriented: outer positive area (shoelace), holes negative
++type IRing = {xs: number[]; ys: number[]; outer: boolean; changed: boolean};
++type Loop = {xs: number[]; ys: number[]; area: number; holes: Loop[]; x0: number; y0: number; x1: number; y1: number};
++
++function area2(xs: number[], ys: number[]): number {
++    let a = 0;
++    for (let p = 0, q = xs.length - 1; p < xs.length; q = p++) a += xs[q] * ys[p] - xs[p] * ys[q];
++    return a;
++}
++
++function makeLoop(xs: number[], ys: number[], area: number): Loop {
++    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
++    for (let k = 0; k < xs.length; k++) {
++        if (xs[k] < x0) x0 = xs[k]; if (xs[k] > x1) x1 = xs[k];
++        if (ys[k] < y0) y0 = ys[k]; if (ys[k] > y1) y1 = ys[k];
++    }
++    return {xs, ys, area, holes: [], x0, y0, x1, y1};
++}
++function boxIn(a: Loop, b: Loop) { return a.x0 >= b.x0 && a.x1 <= b.x1 && a.y0 >= b.y0 && a.y1 <= b.y1; }
++
++// Local snap rounding of residual conflicts (the common case, cheap):
++//  - windows: small boxes around every residual conflict pair
++//  - hot pixels: ring vertices inside the windows and rounded crossing points
++//  - only segments that reach a window are rerouted through the hot pixels they pass through
++//  - changed rings are split at repeated vertices, cross-ring conflicts are rebuilt from edges
++//  - strict re-check of the whole feature, up to 4 iterations, then full snap rounding.
++function snapResidual(rs: Ring[], nc: number): {ring: number[]; outer: boolean}[] {
++    fixStats.snappedFeatures++;
++    fixStats.snapInputRings += rs.length;
++    let rings: IRing[] = rs.map(r => {
++        const xs = r.kx.slice(), ys = r.ky.slice();
++        if ((area2(xs, ys) > 0) !== r.outer) { xs.reverse(); ys.reverse(); }
++        return {xs, ys, outer: r.outer, changed: false};
++    });
++    let areaBefore = 0;
++    for (const r of rings) areaBefore += area2(r.xs, r.ys) / 2;
++    // segment index -> ring index in the oriented copy: reversal changes segment numbers, but the
++    // windows only need coordinates, and the ring identity is kept
++    let W: number[] = [], EH: number[] = [];
++    let cross = new Set<number>();
++    collectWindows(nc, W, EH, cross);
++
++    for (let iter = 0; iter < 4; iter++) {
++        if (iter) fixStats.snapIterations++;
++        localSnap(rings, W, EH);
++        rings = rebuildChanged(rings, cross);
++        const bad = strictCheck(rings);
++        if (!bad) {
++            let areaAfter = 0;
++            for (const r of rings) areaAfter += area2(r.xs, r.ys) / 2;
++            finishStats(areaBefore, areaAfter);
++            fixStats.snapLocal++;
++            return outputIRings(rings);
++        }
++        W = []; EH = []; cross = new Set<number>();
++        collectWindows(bad, W, EH, cross);
++    }
++    fixStats.snapFallback++;
++    const out = fullSnap(rings.map(r => r.xs), rings.map(r => r.ys), rings.map(r => r.outer), areaBefore);
++    return out;
++}
++
++function finishStats(areaBefore: number, areaAfter: number) {
++    fixStats.snapAreaBefore += areaBefore;
++    fixStats.snapAreaAfter += areaAfter;
++    if (areaBefore > 0 && areaAfter < 0.5 * areaBefore) fixStats.snapLostFeatures++;
++}
++
++// windows and crossing points from the conflict pairs in PI/PJ (segment arrays are loaded)
++function collectWindows(n: number, W: number[], EH: number[], cross: Set<number>) {
++    for (let p = 0; p < n; p++) {
++        const i = PI[p], j = PJ[p];
++        const x0 = Math.max(Math.min(X1[i], X2[i]), Math.min(X1[j], X2[j])) - 1;
++        const x1 = Math.min(Math.max(X1[i], X2[i]), Math.max(X1[j], X2[j])) + 1;
++        const y0 = Math.max(Math.min(Y1[i], Y2[i]), Math.min(Y1[j], Y2[j])) - 1;
++        const y1 = Math.min(Math.max(Y1[i], Y2[i]), Math.max(Y1[j], Y2[j])) + 1;
++        W.push(x0, y0, x1, y1);
++        if (SR[i] !== SR[j]) { cross.add(SR[i]); cross.add(SR[j]); }
++        const ax = X1[i], ay = Y1[i], bx = X2[i], by = Y2[i], cx = X1[j], cy = Y1[j], dx = X2[j], dy = Y2[j];
++        const den = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
++        if (den !== 0) {
++            const t = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / den;
++            const u = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / den;
++            if (t >= 0 && t <= 1 && u >= 0 && u <= 1) EH.push(Math.round(ax + t * (bx - ax)), Math.round(ay + t * (by - ay)));
++        }
++    }
++}
++
++
++// Snap windows sorted by left edge with a running maximum of the right edge (as prepBoxes):
++// winHit gives the same answer as a pass over all windows (point or segment box, padded).
++let WXK = new Float64Array(0), WYK = new Float64Array(0), WXE = new Float64Array(0), WYE = new Float64Array(0), WMX = new Float64Array(0);
++let NW = 0;
++function prepWindows(W: number[]) {
++    NW = W.length >> 2;
++    if (WXK.length < NW) {
++        const c = Math.max(NW, WXK.length * 2);
++        WXK = new Float64Array(c); WYK = new Float64Array(c); WXE = new Float64Array(c); WYE = new Float64Array(c); WMX = new Float64Array(c);
++    }
++    const order: number[] = new Array(NW);
++    for (let k = 0; k < NW; k++) order[k] = k;
++    order.sort((a, b) => W[4 * a] - W[4 * b]);
++    let mx = -Infinity;
++    for (let k = 0; k < NW; k++) {
++        const o = 4 * order[k];
++        WXK[k] = W[o]; WYK[k] = W[o + 1]; WXE[k] = W[o + 2]; WYE[k] = W[o + 3];
++        if (WXE[k] > mx) mx = WXE[k];
++        WMX[k] = mx;
++    }
++}
++function winHit(x0: number, y0: number, x1: number, y1: number, pad: number): boolean {
++    // windows with a left edge <= x1 + pad
++    let lo = 0, hi = NW;
++    while (lo < hi) { const mid = (lo + hi) >> 1; if (WXK[mid] <= x1 + pad) lo = mid + 1; else hi = mid; }
++    for (let k = lo - 1; k >= 0; k--) {
++        if (WMX[k] < x0 - pad) break;
++        if (x0 - pad > WXE[k] || y1 + pad < WYK[k] || y0 - pad > WYE[k]) continue;
++        return true;
++    }
++    return false;
++}
++
++function localSnap(rings: IRing[], W: number[], EH: number[]) {
++    let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity;
++    for (let k = 0; k < W.length; k += 4) {
++        if (W[k] < ux0) ux0 = W[k]; if (W[k + 1] < uy0) uy0 = W[k + 1];
++        if (W[k + 2] > ux1) ux1 = W[k + 2]; if (W[k + 3] > uy1) uy1 = W[k + 3];
++    }
++    prepWindows(W);
++    const hot = new Set<number>();
++    const HX: number[] = [], HY: number[] = [];
++    const addHot = (x: number, y: number) => {
++        const k = pkey(x, y);
++        if (!hot.has(k)) { hot.add(k); HX.push(x); HY.push(y); }
++    };
++    for (const r of rings) {
++        for (let k = 0; k < r.xs.length; k++) {
++            const x = r.xs[k], y = r.ys[k];
++            if (x < ux0 || x > ux1 || y < uy0 || y > uy1) continue;
++            if (winHit(x, y, x, y, 0)) addHot(x, y);
++        }
++    }
++    for (let k = 0; k < EH.length; k += 2) addHot(EH[k], EH[k + 1]);
++    fixStats.snapHotPixels += HX.length;
++    // hot pixels sorted by x, to find the ones near a segment by binary search
++    const nh = HX.length;
++    const HO: number[] = new Array(nh);
++    for (let h = 0; h < nh; h++) HO[h] = h;
++    HO.sort((a, b) => HX[a] - HX[b] || a - b);
++    const HOX: number[] = new Array(nh);
++    for (let k = 0; k < nh; k++) HOX[k] = HX[HO[k]];
++    const CH: number[] = [];
++
++    const FT: number[] = [], FH: number[] = [];
++    for (const r of rings) {
++        const xs = r.xs, ys = r.ys, m = xs.length;
++        let nx: number[] | null = null, ny: number[] | null = null;
++        for (let s = 0; s < m; s++) {
++            const t = s + 1 === m ? 0 : s + 1;
++            const ax = xs[s], ay = ys[s], bx = xs[t], by = ys[t];
++            if (nx) { nx.push(ax); ny!.push(ay); }
++            const sx0 = Math.min(ax, bx), sx1 = Math.max(ax, bx), sy0 = Math.min(ay, by), sy1 = Math.max(ay, by);
++            if (sx1 + 0.5 < ux0 || sx0 - 0.5 > ux1 || sy1 + 0.5 < uy0 || sy0 - 0.5 > uy1) continue;
++            if (!winHit(sx0, sy0, sx1, sy1, 0.5)) continue;
++            FT.length = 0; FH.length = 0;
++            // candidates with sx0 - 0.5 <= hx <= sx1 + 0.5, in the original order of hot pixels
++            let lo = 0, hi = nh;
++            while (lo < hi) { const mid = (lo + hi) >> 1; if (HOX[mid] < sx0 - 0.5) lo = mid + 1; else hi = mid; }
++            CH.length = 0;
++            for (let k = lo; k < nh && HOX[k] <= sx1 + 0.5; k++) CH.push(HO[k]);
++            if (CH.length > 1) CH.sort((a, b) => a - b);
++            for (let c = 0; c < CH.length; c++) {
++                const h = CH[c];
++                const hx = HX[h], hy = HY[h];
++                if (hx + 0.5 < sx0 || hx - 0.5 > sx1 || hy + 0.5 < sy0 || hy - 0.5 > sy1) continue;
++                if ((hx === ax && hy === ay) || (hx === bx && hy === by)) continue;
++                const tt = enterT(ax, ay, bx, by, hx, hy, 0.5);
++                if (tt >= 0) { FT.push(tt); FH.push(h); }
++            }
++            if (!FT.length) continue;
++            fixStats.snapRerouted++;
++            if (!nx) { nx = xs.slice(0, s + 1); ny = ys.slice(0, s + 1); }
++            const ord = FT.map((_, k) => k).sort((p, q) => FT[p] - FT[q]);
++            for (const k of ord) { nx.push(HX[FH[k]]); ny!.push(HY[FH[k]]); }
++        }
++        if (nx) { r.xs = nx; r.ys = ny!; r.changed = true; }
++    }
++}
++
++// stack cleanup of an integer ring: duplicates and spikes (cascading), wrap-around
++function cleanXY(xs: number[], ys: number[]): boolean {
++    const keep: number[] = new Array(xs.length).fill(-1);
++    return cleanRing({pts: [] as number[], n: 0, keep, kx: xs, ky: ys, outer: true, bx0: 0, by0: 0, bx1: 0, by1: 0, area: 0, dirty: false, ins: null});
++}
++
++// split a closed integer ring at repeated vertices into simple loops
++function splitLoops(xs: number[], ys: number[]): {xs: number[]; ys: number[]}[] {
++    const pos = new Map<number, number>();
++    const sx: number[] = [], sy: number[] = [], sk: number[] = [];
++    const out: {xs: number[]; ys: number[]}[] = [];
++    for (let k = 0; k < xs.length; k++) {
++        const key = pkey(xs[k], ys[k]);
++        const at = pos.get(key);
++        if (at !== undefined) {
++            out.push({xs: sx.slice(at), ys: sy.slice(at)});
++            for (let q = at + 1; q < sk.length; q++) pos.delete(sk[q]);
++            sx.length = sy.length = sk.length = at + 1;
++        } else {
++            pos.set(key, sx.length);
++            sx.push(xs[k]); sy.push(ys[k]); sk.push(key);
++        }
++    }
++    out.push({xs: sx, ys: sy});
++    return out;
++}
++
++// Changed polygons (shell + holes) are cleaned and split into simple loops. Polygons with a ring
++// in a cross-ring conflict are rebuilt from their edges (winding count, face tracing).
++function rebuildChanged(rings: IRing[], cross: Set<number>): IRing[] {
++    const out: IRing[] = [];
++    const group: IRing[] = [];
++    let k = 0;
++    while (k < rings.length) {
++        let e = k + 1;
++        while (e < rings.length && !rings[e].outer) e++;
++        const poly = rings.slice(k, e);
++        let inCross = false, changed = false;
++        for (let q = k; q < e; q++) { if (cross.has(q)) inCross = true; if (rings[q].changed) changed = true; }
++        k = e;
++        if (inCross) { group.push(...poly); continue; }
++        if (!changed) { out.push(...poly); continue; }
++        const shells: Loop[] = [], holes: {l: Loop; fromShell: boolean; same: boolean}[] = [];
++        for (const r of poly) {
++            if (!r.changed) {
++                const l = makeLoop(r.xs, r.ys, Math.abs(area2(r.xs, r.ys)) / 2);
++                if (r.outer) shells.push(l); else holes.push({l, fromShell: false, same: true});
++                continue;
++            }
++            if (!cleanXY(r.xs, r.ys)) continue;
++            for (const lp of splitLoops(r.xs, r.ys)) {
++                if (lp.xs.length < 3) continue;
++                const a = area2(lp.xs, lp.ys);
++                if (a > 0 && r.outer) shells.push(makeLoop(lp.xs, lp.ys, a / 2));
++                else if (a < 0) holes.push({l: makeLoop(lp.xs, lp.ys, -a / 2), fromShell: r.outer, same: false});
++                // positive loops of a hole ring: inverted part of the hole, dropped
++            }
++        }
++        shells.sort((p, q) => p.area - q.area);
++        // a loop of the shell ring inside another loop of it is a folded part (winding 2): covered
++        for (let a = 0; a < shells.length - 1; a++) {
++            for (let b2 = a + 1; b2 < shells.length; b2++) {
++                if (boxIn(shells[a], shells[b2]) && loopInside(shells[a], shells[b2])) {
++                    fixStats.snapNestedShells++; shells.splice(a--, 1); break;
++                }
++            }
++        }
++        for (const h of holes) {
++            let owner: Loop | null = null;
++            if (shells.length === 1 && h.same) owner = shells[0];
++            else for (const s of shells) {
++                if (s.area > h.l.area && boxIn(h.l, s) && loopInside(h.l, s)) { owner = s; break; }
++            }
++            if (owner) owner.holes.push(h.l); else fixStats.snapDroppedHoles++;
++        }
++        for (const s of shells) {
++            out.push({xs: s.xs, ys: s.ys, outer: true, changed: false});
++            for (const h of s.holes) out.push({xs: h.xs, ys: h.ys, outer: false, changed: false});
++        }
++    }
++    if (group.length) {
++        fixStats.snapGroupRebuilds++;
++        for (const s of rebuild(group.map(r => r.xs), group.map(r => r.ys))) {
++            out.push({xs: s.xs, ys: s.ys, outer: true, changed: false});
++            for (const h of s.holes) out.push({xs: h.xs, ys: h.ys, outer: false, changed: false});
++        }
++    }
++    return out;
++}
++
++// strict validity of integer rings: proper crossings, collinear overlaps, backtracking,
++// any touch inside one ring. Touching of different rings at a point is allowed.
++// Fills PI/PJ, returns the number of bad pairs.
++// Also: a hole that touches its shell (or another hole of the same polygon) at two or more
++// points cuts the interior apart, those touches are bad too.
++let PID: number[] = [];
++const touches: number[] = [];
++function strictCheck(rings: IRing[]): number {
++    const rs: Ring[] = rings.map(r => ({pts: [] as number[], n: 0, keep: r.xs, kx: r.xs, ky: r.ys, outer: r.outer, bx0: 0, by0: 0, bx1: 0, by1: 0, area: 0, dirty: false, ins: null as number[] | null}));
++    PID = [];
++    let p = -1;
++    for (const r of rings) { if (r.outer || p < 0) p++; PID.push(p); }
++    const N = loadSegments(rs, true, null);
++    nPairs = 0;
++    touches.length = 0;
++    if (N < 2) return 0;
++    curN = N;
++    seen.clear();
++    gridPairs(N, 0, testStrict);
++    if (touches.length) {
++        const pts = new Map<number, Set<number>>();
++        for (let k = 0; k < touches.length; k += 4) {
++            const i = touches[k], j = touches[k + 1];
++            const a = Math.min(SR[i], SR[j]), b = Math.max(SR[i], SR[j]);
++            const key = a * rings.length + b;
++            let set = pts.get(key);
++            if (!set) pts.set(key, set = new Set<number>());
++            set.add(pkey(touches[k + 2], touches[k + 3]));
++        }
++        for (let k = 0; k < touches.length; k += 4) {
++            const i = touches[k], j = touches[k + 1];
++            const a = Math.min(SR[i], SR[j]), b = Math.max(SR[i], SR[j]);
++            if (pts.get(a * rings.length + b)!.size >= 2) {
++                const key = i < j ? i * curN + j : j * curN + i;
++                if (!seen.has(key)) { seen.add(key); addPair(i, j); }
++            }
++        }
++    }
++    return nPairs;
++}
++function touchPoint(i: number, j: number) {
++    const ax = X1[i], ay = Y1[i], bx = X2[i], by = Y2[i], cx = X1[j], cy = Y1[j], dx = X2[j], dy = Y2[j];
++    if (orient(ax, ay, bx, by, cx, cy) === 0 && onSeg(ax, ay, bx, by, cx, cy)) return [cx, cy];
++    if (orient(ax, ay, bx, by, dx, dy) === 0 && onSeg(ax, ay, bx, by, dx, dy)) return [dx, dy];
++    if (orient(cx, cy, dx, dy, ax, ay) === 0 && onSeg(cx, cy, dx, dy, ax, ay)) return [ax, ay];
++    if (orient(cx, cy, dx, dy, bx, by) === 0 && onSeg(cx, cy, dx, dy, bx, by)) return [bx, by];
++    return null;
++}
++function testStrict(i: number, j: number) {
++    if (SR[i] !== SR[j] && PID[SR[i]] === PID[SR[j]]) {
++        const t = touchPoint(i, j);
++        if (t) touches.push(i, j, t[0], t[1]);
++    }
++    if (!strictBad(i, j)) return;
++    const key = i < j ? i * curN + j : j * curN + i;
++    if (seen.has(key)) return;
++    seen.add(key);
++    addPair(i, j);
++}
++function strictBad(i: number, j: number): boolean {
++    if (SR[i] === SR[j]) return intConflict(i, j);
++    const ax = X1[i], ay = Y1[i], bx = X2[i], by = Y2[i], cx = X1[j], cy = Y1[j], dx = X2[j], dy = Y2[j];
++    const o1 = orient(ax, ay, bx, by, cx, cy), o2 = orient(ax, ay, bx, by, dx, dy);
++    const o3 = orient(cx, cy, dx, dy, ax, ay), o4 = orient(cx, cy, dx, dy, bx, by);
++    if (o1 * o2 < 0 && o3 * o4 < 0) return true;
++    if (o1 === 0 && o2 === 0) { // collinear: bad if they overlap with positive length
++        const useX = ax !== bx;
++        const p0 = useX ? Math.min(ax, bx) : Math.min(ay, by), p1 = useX ? Math.max(ax, bx) : Math.max(ay, by);
++        const q0 = useX ? Math.min(cx, dx) : Math.min(cy, dy), q1 = useX ? Math.max(cx, dx) : Math.max(cy, dy);
++        return Math.min(p1, q1) - Math.max(p0, q0) > 0;
++    }
++    return false;
++}
++
++function outputIRings(rings: IRing[]): {ring: number[]; outer: boolean}[] {
++    const out: {ring: number[]; outer: boolean}[] = [];
++    for (const r of rings) {
++        const flat: number[] = [];
++        for (let k = 0; k < r.xs.length; k++) flat.push((r.xs[k] / E + TX) / Z2, (r.ys[k] / E + TY) / Z2);
++        flat.push(flat[0], flat[1]);
++        orientByInt(flat, r.xs, r.ys, r.outer);
++        out.push({ring: flat, outer: r.outer});
++    }
++    fixStats.snapOutputRings += out.length;
++    return out;
++}
++
++// Full snap rounding of a feature (fallback, and for nesting problems): every vertex and every
++// crossing is a hot pixel, every segment is rerouted, then all rings are rebuilt from edges.
++// Input rings in tile units (float or integer), any orientation, outer flags.
++function fullSnap(RXin: number[][], RYin: number[][], outerIn: boolean[], areaBefore: number): {ring: number[]; outer: boolean}[] {
++    fixStats.snapFull++;
++    const RX: number[][] = [], RY: number[][] = [];
++    for (let r = 0; r < RXin.length; r++) {
++        const xs = RXin[r].slice(), ys = RYin[r].slice();
++        if ((area2(xs, ys) > 0) !== outerIn[r]) { xs.reverse(); ys.reverse(); }
++        RX.push(xs); RY.push(ys);
++    }
++    let N = 0;
++    for (const xs of RX) N += xs.length;
++    ensureSeg(N);
++    let n = 0;
++    for (let r = 0; r < RX.length; r++) {
++        const xs = RX[r], ys = RY[r], m = xs.length;
++        for (let s = 0; s < m; s++) {
++            const t = s + 1 === m ? 0 : s + 1;
++            X1[n] = xs[s]; Y1[n] = ys[s]; X2[n] = xs[t]; Y2[n] = ys[t];
++            SR[n] = r; SS[n] = s; SM[n] = m;
++            n++;
++        }
++    }
++    const hot = new Map<number, number>();
++    const HX: number[] = [], HY: number[] = [];
++    const addHot = (x: number, y: number) => {
++        const k = pkey(x, y);
++        if (!hot.has(k)) { hot.set(k, HX.length); HX.push(x); HY.push(y); }
++    };
++    for (let i = 0; i < N; i++) addHot(Math.round(X1[i]), Math.round(Y1[i]));
++    gridPairs(N, 0, (i, j) => {
++        if (SR[i] === SR[j]) {
++            const d = Math.abs(SS[i] - SS[j]);
++            if (d === 0 || d === 1 || d === SM[i] - 1) return;
++        }
++        const ax = X1[i], ay = Y1[i], bx = X2[i], by = Y2[i], cx = X1[j], cy = Y1[j], dx = X2[j], dy = Y2[j];
++        const den = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
++        if (den === 0) return;
++        const t = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / den;
++        const u = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / den;
++        if (t < 0 || t > 1 || u < 0 || u > 1) return;
++        addHot(Math.round(ax + t * (bx - ax)), Math.round(ay + t * (by - ay)));
++    });
++    fixStats.snapHotPixels += HX.length;
++
++    const H = HX.length;
++    ensureSeg(N + H);
++    for (let h = 0; h < H; h++) { X1[N + h] = X2[N + h] = HX[h]; Y1[N + h] = Y2[N + h] = HY[h]; SR[N + h] = -1; }
++    const segA: number[] = [], segB: number[] = [];
++    for (let i = 0; i < N; i++) {
++        segA.push(hot.get(pkey(Math.round(X1[i]), Math.round(Y1[i]))) as number);
++        segB.push(hot.get(pkey(Math.round(X2[i]), Math.round(Y2[i]))) as number);
++    }
++    const FS: number[] = [], FT: number[] = [], FH: number[] = [];
++    gridPairs(N + H, 0.5, (i, j) => {
++        if ((i < N) === (j < N)) return;
++        const sg = i < N ? i : j, h = (i < N ? j : i) - N;
++        if (h === segA[sg] || h === segB[sg]) return;
++        const t = enterT(X1[sg], Y1[sg], X2[sg], Y2[sg], HX[h], HY[h], 0.5, true);
++        if (t >= 0) { FS.push(sg); FT.push(t); FH.push(h); }
++    });
++    const order = FS.map((_, k) => k).sort((p, q) => FS[p] - FS[q] || FT[p] - FT[q]);
++    const pathsX: number[][] = [], pathsY: number[][] = [];
++    for (let r = 0; r < RX.length; r++) { pathsX.push([]); pathsY.push([]); }
++    let q = 0;
++    for (let i = 0; i < N; i++) {
++        const px = pathsX[SR[i]], py = pathsY[SR[i]];
++        px.push(HX[segA[i]]); py.push(HY[segA[i]]);
++        if (q < order.length && FS[order[q]] === i) fixStats.snapRerouted++;
++        let last = -1;
++        while (q < order.length && FS[order[q]] === i) {
++            const h = FH[order[q++]];
++            if (h !== last) { px.push(HX[h]); py.push(HY[h]); last = h; }
++        }
++    }
++    const shells = rebuild(pathsX, pathsY);
++    const rings: IRing[] = [];
++    let areaAfter = 0;
++    for (const s of shells) {
++        rings.push({xs: s.xs, ys: s.ys, outer: true, changed: false});
++        areaAfter += s.area;
++        for (const h of s.holes) { rings.push({xs: h.xs, ys: h.ys, outer: false, changed: false}); areaAfter -= h.area; }
++    }
++    finishStats(areaBefore, areaAfter);
++    return outputIRings(rings);
++}
++
++// Valid shells with holes from oriented closed integer paths (outer positive, holes negative):
++// net winding count per edge, face walks with the interior on the left (tightest turn),
++// split at repeated vertices, shells by positive area, holes to the smallest containing shell,
++// shells covered by another shell are dropped.
++function rebuild(pathsX: number[][], pathsY: number[][]): Loop[] {
++    const vid = new Map<number, number>();
++    const VX: number[] = [], VY: number[] = [];
++    const vOf = (x: number, y: number) => {
++        const k = pkey(x, y);
++        let v = vid.get(k);
++        if (v === undefined) { v = VX.length; vid.set(k, v); VX.push(x); VY.push(y); }
++        return v;
++    };
++    const ea: number[] = [], eb: number[] = [];
++    for (let r = 0; r < pathsX.length; r++) {
++        const px = pathsX[r], py = pathsY[r], m = px.length;
++        for (let k = 0; k < m; k++) {
++            const k2 = k + 1 === m ? 0 : k + 1;
++            const a = vOf(px[k], py[k]), b = vOf(px[k2], py[k2]);
++            if (a !== b) { ea.push(a); eb.push(b); }
++        }
++    }
++    const V = VX.length;
++    const net = new Map<number, number>();
++    for (let e = 0; e < ea.length; e++) {
++        const a = ea[e], b = eb[e];
++        const key = a < b ? a * V + b : b * V + a;
++        net.set(key, (net.get(key) || 0) + (a < b ? 1 : -1));
++    }
++    const EA: number[] = [], EB: number[] = [];
++    for (const [key, c] of net) {
++        if (!c) continue;
++        const a = Math.floor(key / V), b = key - a * V;
++        for (let k = 0; k < Math.abs(c); k++) {
++            if (c > 0) { EA.push(a); EB.push(b); } else { EA.push(b); EB.push(a); }
++        }
++    }
++    const outE: number[][] = VX.map((): number[] => []);
++    for (let e = 0; e < EA.length; e++) outE[EA[e]].push(e);
++    const used = new Uint8Array(EA.length);
++
++    const loops: number[][] = [];
++    for (let e0 = 0; e0 < EA.length; e0++) {
++        if (used[e0]) continue;
++        const walk: number[] = [];
++        let e = e0;
++        for (;;) {
++            used[e] = 1;
++            walk.push(EA[e]);
++            const u = EA[e], v = EB[e];
++            const cand = outE[v];
++            let best = -1;
++            if (cand.length === 1) {
++                if (!used[cand[0]] || cand[0] === e0) best = cand[0];
++            } else {
++                const d0x = VX[u] - VX[v], d0y = VY[u] - VY[v];
++                let bestAng = Infinity;
++                for (const f of cand) {
++                    if (used[f] && f !== e0) continue;
++                    const w = EB[f];
++                    const dx = VX[w] - VX[v], dy = VY[w] - VY[v];
++                    let ang = Math.atan2(d0x * dy - d0y * dx, d0x * dx + d0y * dy);
++                    if (ang < 0) ang += 2 * Math.PI;
++                    const cw = ang === 0 ? 2 * Math.PI : 2 * Math.PI - ang;
++                    if (cw < bestAng) { bestAng = cw; best = f; }
++                }
++            }
++            if (best < 0) { if (v !== EA[e0]) fixStats.snapBrokenWalks++; break; }
++            if (best === e0) break;
++            e = best;
++        }
++        const stack: number[] = [];
++        const pos = new Map<number, number>();
++        for (const v of walk) {
++            const k = pos.get(v);
++            if (k !== undefined) {
++                loops.push(stack.slice(k));
++                for (let q = k + 1; q < stack.length; q++) pos.delete(stack[q]);
++                stack.length = k + 1;
++            } else {
++                pos.set(v, stack.length);
++                stack.push(v);
++            }
++        }
++        loops.push(stack);
++    }
++
++    const shells: Loop[] = [], holes: Loop[] = [];
++    for (const lp of loops) {
++        if (lp.length < 3) continue;
++        const xs = lp.map(v => VX[v]), ys = lp.map(v => VY[v]);
++        const a = area2(xs, ys);
++        if (a > 0) shells.push(makeLoop(xs, ys, a / 2));
++        else if (a < 0) holes.push(makeLoop(xs, ys, -a / 2));
++    }
++    return nestLoops(shells, holes);
++}
++
++// holes go to the smallest shell around them (dropped if none), shells inside another shell
++// and not inside one of its holes are dropped
++function nestLoops(shells: Loop[], holes: Loop[]): Loop[] {
++    shells.sort((p, q) => p.area - q.area);
++    for (const h of holes) {
++        let owner: Loop | null = null;
++        for (const s of shells) {
++            if (s.area <= h.area || !boxIn(h, s)) continue;
++            if (loopInside(h, s)) { owner = s; break; }
++        }
++        if (owner) owner.holes.push(h); else fixStats.snapDroppedHoles++;
++    }
++    const live: Loop[] = [];
++    for (let a = 0; a < shells.length; a++) {
++        const s = shells[a];
++        let covered = false;
++        for (let b = a + 1; b < shells.length && !covered; b++) {
++            const p = shells[b];
++            if (!boxIn(s, p) || !loopInside(s, p)) continue;
++            covered = !p.holes.some(h => boxIn(s, h) && loopInside(s, h));
++        }
++        if (covered) fixStats.snapNestedShells++;
++        else live.push(s);
++    }
++    return live;
++}
++
++// point in ring, exact: 1 inside, 0 on boundary, -1 outside (coordinates times mul)
++function pip(px: number, py: number, xs: number[], ys: number[], mul: number): number {
++    let inside = false;
++    for (let i = 0, j = xs.length - 1; i < xs.length; j = i++) {
++        const ax = xs[j] * mul, ay = ys[j] * mul, bx = xs[i] * mul, by = ys[i] * mul;
++        const c = (bx - ax) * (py - ay) - (px - ax) * (by - ay);
++        if (c === 0 && onSeg(ax, ay, bx, by, px, py)) return 0;
++        if ((ay > py) !== (by > py)) {
++            if (by > ay ? c > 0 : c < 0) inside = !inside;
++        }
++    }
++    return inside ? 1 : -1;
++}
++
++// Rings without crossings: is every hole inside its own shell, and no shell inside another
++// shell's interior? (A shell inside a hole of another shell is fine.)
++function nestingProblem(rs: Ring[]): boolean {
++    const n = rs.length;
++    const bx0: number[] = [], by0: number[] = [], bx1: number[] = [], by1: number[] = [];
++    for (const r of rs) {
++        let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
++        for (let k = 0; k < r.kx.length; k++) {
++            const x = r.kx[k], y = r.ky[k];
++            if (x < a) a = x; if (x > c) c = x; if (y < b) b = y; if (y > d) d = y;
++        }
++        bx0.push(a); by0.push(b); bx1.push(c); by1.push(d);
++    }
++    const within = (i: number, j: number) => bx0[i] >= bx0[j] && bx1[i] <= bx1[j] && by0[i] >= by0[j] && by1[i] <= by1[j];
++    const inside = (i: number, j: number) => within(i, j) && loopInside({xs: rs[i].kx, ys: rs[i].ky}, {xs: rs[j].kx, ys: rs[j].ky});
++    let shell = -1;
++    for (let r = 0; r < n; r++) {
++        if (rs[r].outer) shell = r;
++        else if (shell < 0 || !inside(r, shell)) return true;
++    }
++    const shells: number[] = [];
++    for (let r = 0; r < n; r++) if (rs[r].outer) shells.push(r);
++    if (shells.length < 2) return false;
++    shells.sort((p, q) => bx0[p] - bx0[q]);
++    for (let a = 0; a < shells.length; a++) {
++        const i = shells[a];
++        for (let b = 0; b < shells.length; b++) {
++            const j = shells[b];
++            if (bx0[j] > bx0[i]) break;
++            if (i === j || !inside(i, j)) continue;
++            let inHole = false;
++            for (let h = j + 1; h < n && !rs[h].outer; h++) if (inside(i, h)) { inHole = true; break; }
++            if (!inHole) return true;
++        }
++    }
++    return false;
++}
++
++// is ring h inside ring s (rings do not cross; the first vertex off the boundary decides)
++function loopInside(h: {xs: number[]; ys: number[]}, s: {xs: number[]; ys: number[]}): boolean {
++    for (let k = 0; k < h.xs.length; k++) {
++        const r = pip(h.xs[k], h.ys[k], s.xs, s.ys, 1);
++        if (r !== 0) return r > 0;
++    }
++    for (let k = 0; k < h.xs.length; k++) {
++        const k2 = (k + 1) % h.xs.length;
++        const r = pip(h.xs[k] + h.xs[k2], h.ys[k] + h.ys[k2], s.xs, s.ys, 2);
++        if (r !== 0) return r > 0;
++    }
++    return false;
++}
++
++// test hook: full snap rounding of rings in tile units, output rings in tile units
++export function fullSnapForTest(rings: {xs: number[]; ys: number[]; outer: boolean}[]): {ring: number[]; outer: boolean}[] {
++    const e = E, z = Z2, tx = TX, ty = TY;
++    E = 1; Z2 = 1; TX = 0; TY = 0;
++    try {
++        return fullSnap(rings.map(r => r.xs), rings.map(r => r.ys), rings.map(r => r.outer), 0);
++    } finally {
++        E = e; Z2 = z; TX = tx; TY = ty;
++    }
++}
+diff --git a/src/tile.ts b/src/tile.ts
+index 253e274..9fed71d 100644
+--- a/src/tile.ts
++++ b/src/tile.ts
+@@ -1,3 +1,4 @@
++import {selectPolygonRings, detectState, type FixMode} from "./polygon-fix";
+ import type { GeoJSONVTInternalFeature, GeoJSONVTInternalLineStringFeature, GeoJSONVTInternalMultiLineStringFeature, GeoJSONVTInternalMultiPointFeature, GeoJSONVTInternalMultiPolygonFeature, GeoJSONVTInternalPointFeature, GeoJSONVTInternalPolygonFeature, GeoJSONVTInternalTile, GeoJSONVTInternalTileFeature, GeoJSONVTOptions, SliceFixedArray } from "./definitions";
+ 
+ export const GEOJSONVT_CLIP_START = 'geojsonvt_clip_start';
+@@ -53,10 +54,14 @@ function addFeature(tile: GeoJSONVTInternalTile, feature: GeoJSONVTInternalFeatu
+             addLineTileFeautre(tile, feature, tolerance, options);
+             return;
+         case 'MultiLineString':
++            addLinesTileFeature(tile, feature, tolerance);
++            return;
+         case 'Polygon':
++            if (options.polygonFix && options.polygonFix !== 'none') { addFixedPolygonFeature(tile, feature, tolerance, options); return; }
+             addLinesTileFeature(tile, feature, tolerance);
+             return;
+         case 'MultiPolygon': 
++            if (options.polygonFix && options.polygonFix !== 'none') { addFixedPolygonFeature(tile, feature, tolerance, options); return; }
+             addMultiPolygonTileFeature(tile, feature, tolerance);
+             return;
+     }
+@@ -140,6 +145,36 @@ function addMultiPolygonTileFeature(tile: GeoJSONVTInternalTile, feature: GeoJSO
+     tile.features.push(tileFeature);
+ }
+ 
++function addFixedPolygonFeature(tile: GeoJSONVTInternalTile, feature: GeoJSONVTInternalPolygonFeature | GeoJSONVTInternalMultiPolygonFeature, tolerance: number, options: GeoJSONVTOptions) {
++    const sqTolerance = tolerance * tolerance;
++    const polys: SliceFixedArray[][] = feature.type === 'Polygon' ? [feature.geometry] : feature.geometry;
++    const rings: ArrayLike<number>[] = [];
++    const outer: boolean[] = [];
++    for (const polygon of polys) {
++        for (let i = 0; i < polygon.length; i++) {
++            const geom = polygon[i];
++            tile.numPoints += geom.points.length / 3;
++            if (tolerance > 0 && geom.size < sqTolerance) {
++                if (i === 0) break; // outer ring too small: its holes go too
++                continue;
++            }
++            rings.push(geom.points);
++            outer.push(i === 0);
++        }
++    }
++    const selected = selectPolygonRings(rings, outer, tolerance === 0 ? 0 : sqTolerance, tile.z, tile.x, tile.y, options.extent, options.polygonFix as FixMode, options.buffer);
++    const geometry: number[][] = [];
++    for (const {ring} of selected) {
++        tile.numSimplified += ring.length / 2;
++        geometry.push(ring); // already wound by the rounded coordinates (see polygon-fix.ts)
++    }
++    if (!geometry.length) return;
++    const tileFeature: GeoJSONVTInternalTileFeature = {type: 3, tags: feature.tags || null, geometry};
++    if (feature.id !== null) tileFeature.id = feature.id;
++    if (options.polygonFix === 'detect' && detectState.flag) (tileFeature as unknown as {flag: number}).flag = 1;
++    tile.features.push(tileFeature);
++}
++
+ function addLine(result: number[][], geom: SliceFixedArray, tile: GeoJSONVTInternalTile, tolerance: number, isPolygon: boolean, isOuter: boolean) {
+     const sqTolerance = tolerance * tolerance;
+ 
+diff --git a/src/transform.ts b/src/transform.ts
+index 0b21b9c..4b27ecb 100644
+--- a/src/transform.ts
++++ b/src/transform.ts
+@@ -7,6 +7,8 @@ import type { GeoJSONVTFeatureNonPoint, GeoJSONVTFeaturePoint, GeoJSONVTInternal
+  * @param extent - the tile extent (usually 4096)
+  * @returns the transformed tile
+  */
++export let roundCoords = true;
++export function setRoundCoords(v: boolean) { roundCoords = v; }
+ export function transformTile(tile: GeoJSONVTInternalTile, extent: number): GeoJSONVTTile {
+     if (tile.transformed) {
+         return tile as GeoJSONVTTile;
+@@ -65,6 +67,7 @@ function transformNonPointFeature(feature: GeoJSONVTInternalTileFeatureNonPoint,
+ }
+ 
+ function transformPoint(x: number, y: number, extent: number, z2: number, tx: number, ty: number): [number, number] {
++    if (!roundCoords) return [extent * (x * z2 - tx), extent * (y * z2 - ty)];
+     return [
+         Math.round(extent * (x * z2 - tx)),
+         Math.round(extent * (y * z2 - ty))

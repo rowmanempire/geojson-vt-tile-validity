@@ -1,0 +1,30 @@
+{
+ "structure": {
+  "features": 1539,
+  "ms": 259.6,
+  "invalid": 0,
+  "emptied": 0,
+  "border": 0,
+  "inside": 0
+ },
+ "linework": {
+  "features": 1539,
+  "ms": 1290.3,
+  "invalid": 0,
+  "emptied": 0,
+  "border": 0,
+  "inside": 0
+ },
+ "buffer0": {
+  "features": 1539,
+  "ms": 141.2,
+  "invalid": 0,
+  "emptied": 0,
+  "border": 0,
+  "inside": 0
+ },
+ "is_valid_ms": 70.0,
+ "features": 1539,
+ "geos": "3.14.1",
+ "shapely": "2.2.0"
+}

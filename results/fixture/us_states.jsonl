@@ -1,0 +1,3 @@
+{"mode":"clean","tiles":105,"tilesDiffer":5,"featuresDiffer":55,"sameAfterDedupe":4,"ringsBase":136,"ringsMode":117,"vertsBase":2241,"vertsMode":2182}
+{"mode":"refine","tiles":105,"tilesDiffer":21,"featuresDiffer":77,"sameAfterDedupe":2,"ringsBase":228,"ringsMode":233,"vertsBase":4370,"vertsMode":4365}
+{"mode":"snap","tiles":105,"tilesDiffer":25,"featuresDiffer":81,"sameAfterDedupe":2,"ringsBase":288,"ringsMode":286,"vertsBase":5911,"vertsMode":5903}

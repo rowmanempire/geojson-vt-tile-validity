@@ -1,0 +1,108 @@
+{
+ "features": 245,
+ "jstsEmpty": 19,
+ "jstsEmptyGe64": 18,
+ "jstsEmptyCcwDisagree": 19,
+ "otherCcwDisagree": 5,
+ "geosEmpty": 0,
+ "jstsEmptyGeosNot": 19,
+ "revRescues": 16,
+ "perPolyRescues": 0,
+ "jstsEmptyMulti": 0,
+ "jstsEmptyFirstShellCW": 19,
+ "jstsEmptyFirstShellCCW": 0,
+ "allShellsCW": 24,
+ "allShellsCCW": 221,
+ "examples": [
+  {
+   "k": "10/574/295",
+   "id": 127,
+   "polygons": 1,
+   "rings": 1,
+   "inputArea": 65150.5,
+   "geosArea": 65150.5,
+   "jstsArea": 0,
+   "jstsReversedArea": 65150.5,
+   "jstsPerPolygonArea": 0,
+   "error": "Self-intersection",
+   "shellCCW": [
+    false
+   ]
+  },
+  {
+   "k": "10/574/296",
+   "id": 355,
+   "polygons": 1,
+   "rings": 1,
+   "inputArea": 140,
+   "geosArea": 140,
+   "jstsArea": 0,
+   "jstsReversedArea": 0,
+   "jstsPerPolygonArea": 0,
+   "error": "Self-intersection",
+   "shellCCW": [
+    false
+   ]
+  },
+  {
+   "k": "10/574/296",
+   "id": 692,
+   "polygons": 1,
+   "rings": 1,
+   "inputArea": 181,
+   "geosArea": 181,
+   "jstsArea": 0,
+   "jstsReversedArea": 181,
+   "jstsPerPolygonArea": 0,
+   "error": "Self-intersection",
+   "shellCCW": [
+    false
+   ]
+  },
+  {
+   "k": "12/2295/1183",
+   "id": 37,
+   "polygons": 1,
+   "rings": 1,
+   "inputArea": 42.5,
+   "geosArea": 42.5,
+   "jstsArea": 0,
+   "jstsReversedArea": 42.5,
+   "jstsPerPolygonArea": 0,
+   "error": "Self-intersection",
+   "shellCCW": [
+    false
+   ]
+  },
+  {
+   "k": "12/2299/1183",
+   "id": 14,
+   "polygons": 1,
+   "rings": 1,
+   "inputArea": 671594,
+   "geosArea": 671594,
+   "jstsArea": 0,
+   "jstsReversedArea": 671594,
+   "jstsPerPolygonArea": 0,
+   "error": "Self-intersection",
+   "shellCCW": [
+    false
+   ]
+  },
+  {
+   "k": "12/2298/1185",
+   "id": 2,
+   "polygons": 1,
+   "rings": 1,
+   "inputArea": 5444.5,
+   "geosArea": 5444.5,
+   "jstsArea": 0,
+   "jstsReversedArea": 5444.5,
+   "jstsPerPolygonArea": 0,
+   "error": "Self-intersection",
+   "shellCCW": [
+    false
+   ]
+  }
+ ]
+}
